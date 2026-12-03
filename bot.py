@@ -1451,6 +1451,19 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         except Exception as e:
             logger.warning(f"price request approver input: {e}")
 
+    # Образцы: фраза менеджера «кто клиент и что сказал» после кнопки итога или ответом
+    # на карточку (план 2026-12-03-обратная-связь-по-образцам)
+    if (_u and message.text and message.chat_id == _u.id and not message.text.startswith("/")):
+        try:
+            import samples_feedback as _smp
+            _r = message.reply_to_message
+            _name = _smp.take_text(_u.id, _r.message_id if _r else None, message.text)
+            if _name:
+                await message.reply_text(f"Записал по образцу {_name}. Спасибо.")
+                return
+        except Exception as e:
+            logger.warning(f"samples feedback text: {e}")
+
     async def safe_reply(text, **kwargs):
         """Отправляет ответ, при ошибке цитаты — без неё."""
         try:
@@ -6742,6 +6755,8 @@ def main():
         "/svetofor", "/svetofor_batch",
         # владелец: должники, которые дольше всех не платят (owner_only внутри)
         "/pdz_nopay",
+        # владелец: опрос менеджеров по образцам и сводка (owner-гейт внутри)
+        "/samples_ask", "/samples_summary",
     }
 
     async def _commands_disabled(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -7172,6 +7187,34 @@ def main():
             "Учту в следующих разборах.")
 
     app.add_handler(CallbackQueryHandler(handle_patrol_comment_callback, pattern=r"^patrolc:\d+$"))
+
+    # ─── Образцы: итог менеджера по кнопке (план 2026-12-03-обратная-связь-по-образцам) ───
+    import samples_feedback as _smp
+    app.add_handler(CallbackQueryHandler(_smp.on_button, pattern=r"^smp:[otnx]:[0-9a-f-]{36}$"))
+
+    async def cmd_samples_ask(update, context):
+        if not update.effective_user or update.effective_user.id != OWNER_CHAT_ID:
+            return
+        arg = context.args[0] if context.args else None
+        try:
+            y, m = _smp.parse_period(arg)
+            st = await _smp.ask_month(context.bot, OWNER_CHAT_ID, y, m)
+        except Exception as exc:
+            logger.exception("samples_ask")
+            await update.message.reply_text(f"Не получилось: {exc}")
+            return
+        await update.message.reply_text(
+            f"Образцы {m:02d}.{y}: найдено {st['found']}, отправлено {st['sent']} "
+            f"(из них вам {st['to_owner']}), ошибок {st['failed']}.")
+
+    async def cmd_samples_summary(update, context):
+        if not update.effective_user or update.effective_user.id != OWNER_CHAT_ID:
+            return
+        y, m = _smp.parse_period(context.args[0] if context.args else None)
+        await update.message.reply_text(_smp.summary_text(f"{y}-{m:02d}"), parse_mode="HTML")
+
+    app.add_handler(CommandHandler("samples_ask", cmd_samples_ask))
+    app.add_handler(CommandHandler("samples_summary", cmd_samples_summary))
 
     # ─── Алармы amoCRM ───────────────────────────────────────────────────────
     app.add_handler(CommandHandler("myamoid", leads_only(lambda u, c: cmd_myamoid(u, c, db))))
@@ -7661,6 +7704,26 @@ def main():
         time=_fp_time(hour=12, minute=0, tzinfo=_fp_tz.utc),   # 15:00 МСК
     )
     app.job_queue.run_repeating(_fishki_review_ask_wrapper, interval=900, first=260)
+
+    # Образцы: опрос менеджеров в последний день месяца 15:00 МСК, напоминание и сводка 12:00 МСК
+    async def _samples_month_end_wrapper(context):
+        try:
+            st = await _smp.month_end_tick(app.bot, OWNER_CHAT_ID)
+            if st:
+                logger.info(f"samples_feedback month_end: {st}")
+        except Exception as e:
+            logger.error(f"samples_feedback month_end: {e}", exc_info=True)
+
+    async def _samples_remind_wrapper(context):
+        try:
+            st = await _smp.remind_and_summarize(app.bot, OWNER_CHAT_ID)
+            if st.get("reminded") or st.get("summaries"):
+                logger.info(f"samples_feedback remind: {st}")
+        except Exception as e:
+            logger.error(f"samples_feedback remind: {e}", exc_info=True)
+
+    app.job_queue.run_daily(_samples_month_end_wrapper, time=_fp_time(hour=12, minute=0, tzinfo=_fp_tz.utc))
+    app.job_queue.run_daily(_samples_remind_wrapper, time=_fp_time(hour=9, minute=0, tzinfo=_fp_tz.utc))
 
     # ────────────────────────────────────────────────────────────────────
     # ЭДО: неподписанные документы в Диадоке – синхронизация раз в 2 часа
