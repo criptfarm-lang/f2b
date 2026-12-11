@@ -7289,6 +7289,12 @@ def main():
         dev_backlog.register(app, db, OWNER_CHAT_ID)
     except Exception as e:
         logger.exception(f"dev_backlog.register упал: {e}")
+    # Сверка пломб по фото в группе «F2B СКЛАД» (доработка №56, 11.12.2026).
+    try:
+        import seal_watch
+        seal_watch.register(app, db)
+    except Exception as e:
+        logger.exception(f"seal_watch.register упал: {e}")
     # Сторис-студия: фото/видео собственника в личке → очередь сторис (ДО catch-all
     # handle_message). Включается ключом bot_settings.stories_studio_enabled = '1'.
     # План: 2026-09-22-сторис-студия-в-боте (репо «второй мозг»).
