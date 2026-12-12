@@ -102,6 +102,17 @@ PAIRS_SQL = """
      WHERE b.yield_pct > 0 AND NOT COALESCE(c.archived, false)"""
 
 
+# Частота продаж: число отгрузок по позиции в последнем снимке плана производства (окно ~2 недели)
+FREQ_SQL = """
+    SELECT sku_code, SUM(docs)::int n FROM production.plan_demand
+     WHERE snapshot_id = (SELECT MAX(snapshot_id) FROM production.plan_demand) AND sku_code IS NOT NULL
+     GROUP BY sku_code"""
+
+
+async def freq() -> dict:
+    return {r["sku_code"]: r["n"] for r in await q(FREQ_SQL)}
+
+
 async def settings() -> dict:
     rows = await q("SELECT key, value FROM bot_settings WHERE key = ANY(%s)", (list(DEFAULTS),))
     out = dict(DEFAULTS)
@@ -234,13 +245,18 @@ def register(app, owner_id: int) -> None:
         rows = await q(PAIRS_SQL)
         names = {r["sku_code"]: r["sku_name"] for r in rows}
         at = {c: attrs(n) for c, n in names.items()}
+        fr = await freq()
         chosen = context.user_data.setdefault("ccf", [])
         while True:
             left = [c for c in names if all(at[c][k] == v for (k, _), (v, _a) in zip(STEPS, chosen))]
             if len(chosen) == len(STEPS) or len(left) <= 1:
                 break
             key, title = STEPS[len(chosen)]
-            opts = sorted({at[c][key] for c in left})
+            # слева направо – чаще продаются (сумма отгрузок ГП под кнопкой), при равенстве – по алфавиту
+            w: dict[str, int] = {}
+            for c in left:
+                w[at[c][key]] = w.get(at[c][key], 0) + fr.get(c, 0)
+            opts = sorted(w, key=lambda o: (-w[o], o))
             if len(opts) == 1:
                 chosen.append((opts[0], True))
                 continue
@@ -269,7 +285,7 @@ def register(app, owner_id: int) -> None:
             await msg.reply_text("Таких ГП с выходом нет.")
             return
         kb = [[InlineKeyboardButton(f"{c} {names[c]}"[:60], callback_data=f"cc:s:{c}")]
-              for c in sorted(left, key=lambda c: names[c])[:MAX_BTNS]]
+              for c in sorted(left, key=lambda c: (-fr.get(c, 0), names[c]))[:MAX_BTNS]]
         kb.append([InlineKeyboardButton("« назад", callback_data="cc:b"), InlineKeyboardButton("заново", callback_data="cc:go")])
         await (msg.edit_text if edit else msg.reply_text)("Выберите ГП", reply_markup=InlineKeyboardMarkup(kb))
 
