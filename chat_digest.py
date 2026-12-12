@@ -71,7 +71,8 @@ SYSTEM_PROMPT = """Ты — аналитик отдела продаж рыбн�
 - quote — короткая обезличенная цитата (как в диалоге, с масками [VOLUME]/[AMOUNT]/…),
   подтверждающая сигнал (хранится в базе, в дайджест не выводится).
 - Один диалог может дать несколько сигналов разных типов, но не дублируй один и тот
-  же смысл. Если диалог штатный — не возвращай по нему ничего.
+  же смысл. Одно событие – одна категория: если клиент недоволен из-за нашего
+  факапа (пересорт, опоздание, недовоз), это ТОЛЬКО our_failure, без complaint. Если диалог штатный — не возвращай по нему ничего.
 - Не выдумывай: опирайся только на текст диалога."""
 
 TOOL = {
@@ -137,6 +138,7 @@ def fetch_dialogues(db, hours: int = 24) -> list[dict]:
                 "contact_name": _clean_name(r.get("contact_name")),
                 # менеджер: сначала из ручной разметки чата, потом из сообщения
                 "manager_name": _clean_name(r.get("cm_manager") or r.get("manager_name")),
+                "manager_marked": bool(_clean_name(r.get("cm_manager"))),
                 "company_name": _clean_name(r.get("cm_company")),
                 "messages": [],
             },
@@ -145,6 +147,7 @@ def fetch_dialogues(db, hours: int = 24) -> list[dict]:
             d["contact_name"] = _clean_name(r.get("contact_name"))
         if not d["manager_name"]:
             d["manager_name"] = _clean_name(r.get("cm_manager") or r.get("manager_name"))
+            d["manager_marked"] = bool(_clean_name(r.get("cm_manager")))
         if not d["company_name"]:
             d["company_name"] = _clean_name(r.get("cm_company"))
         d["messages"].append(
@@ -241,6 +244,7 @@ async def _classify_batch(client: AsyncAnthropic, dialogues: list[dict]) -> list
                     # локальная привязка (в Claude не уходила)
                     "chat_id": dlg["chat_id"],
                     "manager_name": dlg.get("manager_name"),
+                    "manager_marked": dlg.get("manager_marked"),
                     "contact_name": dlg.get("contact_name"),
                     "company_name": dlg.get("company_name"),
                 }
@@ -271,7 +275,7 @@ async def _enrich_with_amocrm(signals: list[dict], db=None) -> None:
             _resolve_amocrm_lead_id,
             _resolve_amocrm_responsible,
         )
-        from amocrm import get_lead
+        from amocrm import amo_get, get_lead
     except Exception as e:  # модуль/зависимость недоступны — дайджест без ссылок
         logger.info("chat_digest: amoCRM-обогащение пропущено: %s", e)
         return
@@ -285,18 +289,29 @@ async def _enrich_with_amocrm(signals: list[dict], db=None) -> None:
         if cid not in chats or (not chats[cid] and s.get("contact_name")):
             chats[cid] = s.get("contact_name")
 
-    # не больше 3 чатов разом: пачкой amoCRM отвечает 429, и сигнал молча
-    # остаётся без сделки
-    sem = asyncio.Semaphore(3)
+    # по одному чату с паузой: даже 3 разом amoCRM отвечал 429 (12.12.2026), и сигнал
+    # молча оставался без сделки и компании
+    sem = asyncio.Semaphore(1)
 
     async def _resolve(cid: str, contact_name: str | None):
         async with sem:
+            await asyncio.sleep(0.5)
             lead_id = await _resolve_amocrm_lead_id(
                 cid, contact_name, phone=_chat_phone(db, cid))
             _, resp_name = await _resolve_amocrm_responsible(lead_id)
             lead = await get_lead(int(lead_id)) if lead_id else None
+            company = None
+            comps = ((lead or {}).get("_embedded") or {}).get("companies") or []
+            if comps:
+                c = await amo_get(f"/companies/{comps[0]['id']}")
+                company = _clean_name((c or {}).get("name"))
+            # компании у сделки нет – название сделки («Ла Фуд (Нижний Новгород)»),
+            # если это не служебное «Сделка #…»
+            lname = _clean_name((lead or {}).get("name"))
+            if not company and lname and not re.match(r"(?i)^(сделка|новая сделка|автосделка)\b", lname):
+                company = lname
         procurement = (lead or {}).get("pipeline_id") == PROCUREMENT_PIPELINE_ID
-        return cid, lead_id, resp_name, procurement
+        return cid, lead_id, resp_name, procurement, company
 
     resolved = await asyncio.gather(
         *[_resolve(cid, name) for cid, name in chats.items()],
@@ -306,16 +321,22 @@ async def _enrich_with_amocrm(signals: list[dict], db=None) -> None:
     for r in resolved:
         if isinstance(r, Exception):
             continue
-        cid, lead_id, resp_name, procurement = r
-        by_chat[cid] = (lead_id, resp_name, procurement)
+        cid, lead_id, resp_name, procurement, company = r
+        by_chat[cid] = (lead_id, resp_name, procurement, company)
 
     for s in signals:
-        lead_id, resp_name, procurement = by_chat.get(s.get("chat_id"), (None, None, False))
+        lead_id, resp_name, procurement, company = by_chat.get(
+            s.get("chat_id"), (None, None, False, None))
         if lead_id:
             s["lead_id"] = lead_id
         if procurement:
             s["_procurement"] = True
-        if not s.get("manager_name") and resp_name:
+        # клиент – компания сделки в amoCRM, а не имя контакта в мессенджере
+        # («Ruslan», «Елена 92 zakup@…»); собственник 12.12.2026
+        if company:
+            s["company_name"] = company
+        # менеджер: ручная разметка чата > ответственный по сделке > подпись в сообщении
+        if resp_name and not s.get("manager_marked"):
             s["manager_name"] = resp_name
 
 
@@ -447,11 +468,14 @@ _TYPE_LABELS = {
 }
 _TYPE_ORDER = ["our_failure", "complaint", "sla_miss", "missed_request",
                "payment_issue", "competitor_or_pricing"]
+# В сообщение собственнику – только факапы и претензии (собственник 12.12.2026);
+# остальные типы по-прежнему пишутся в chat_signals для протоколов и разборов.
+_DIGEST_TYPES = ["our_failure", "complaint"]
 _SEV_RANK = {"high": 0, "medium": 1, "low": 2}
 
 
 MAX_PER_TYPE = 8
-_HEAD_LIMIT = 30
+_HEAD_LIMIT = 40
 _SUMMARY_LIMIT = 80
 
 # Закупщики. Их переписка — это сырьё и поставщики, а не работа менеджера с
@@ -474,10 +498,35 @@ def _short(text: str, limit: int) -> str:
     return cut.rstrip(" .,;:") + "…"
 
 
+def _digest_pick(signals: list[dict]) -> list[dict]:
+    """Факапы и претензии без дублей: один чат – одна строка. Чат с факапом в претензиях
+    не повторяется (одно событие), внутри блока – самый серьёзный сигнал чата."""
+    best: dict[tuple, dict] = {}
+    for s in signals:
+        if s.get("type") not in _DIGEST_TYPES:
+            continue
+        key = (s.get("chat_id") or id(s), s["type"])
+        cur = best.get(key)
+        rank = (_SEV_RANK.get(s.get("severity"), 1), -(s.get("confidence") or 0))
+        if cur is None or rank < (_SEV_RANK.get(cur.get("severity"), 1), -(cur.get("confidence") or 0)):
+            best[key] = s
+    fail_chats = {k[0] for k in best if k[1] == "our_failure"}
+    return [s for k, s in best.items() if not (k[1] == "complaint" and k[0] in fail_chats)]
+
+
+def _client_label(s: dict) -> str:
+    who = s.get("company_name") or s.get("contact_name") or "клиент неизв."
+    who = _short(who, _HEAD_LIMIT)
+    if who.count("(") > who.count(")"):          # обрезали посреди скобок
+        who = who[:who.rindex("(")].rstrip(" .,;:") or who
+    return who
+
+
 def render_digest(signals: list[dict], day_label: str = "за сутки") -> str:
     """Сжатый markdown-дайджест: одна строка на сигнал — тезис + ссылка на сделку."""
+    signals = _digest_pick(signals)
     if not signals:
-        return f"📊 *Анализ переписок {day_label}*\n\nПроблемных сигналов не найдено — всё штатно."
+        return f"📊 *Анализ переписок {day_label}*\n\nПроблемных сигналов не найдено – всё штатно."
 
     by_type: dict[str, list[dict]] = {}
     for s in signals:
@@ -491,7 +540,7 @@ def render_digest(signals: list[dict], day_label: str = "за сутки") -> st
         group.sort(key=lambda x: (_SEV_RANK.get(x.get("severity"), 1), -(x.get("confidence") or 0)))
         lines.append(f"*{_TYPE_LABELS[t]}* ({len(group)})")
         for s in group[:MAX_PER_TYPE]:
-            who = _short(s.get("company_name") or s.get("contact_name") or "клиент неизв.", _HEAD_LIMIT)
+            who = _client_label(s)
             thesis = _short(s.get("summary", ""), _SUMMARY_LIMIT)
             lead_id = s.get("lead_id")
             head = f"[{who}]({_LEAD_URL.format(lead_id)})" if lead_id else who
