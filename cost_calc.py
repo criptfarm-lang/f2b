@@ -138,17 +138,27 @@ def _owner(update: Update, owner_id: int) -> bool:
     return bool(update.effective_user and update.effective_user.id == owner_id)
 
 
+def gp_title(p: dict) -> str:
+    """Заголовок: «11002 Лосось с/с ЗАМ Трим ПР»; у группы ОХЛ+СМ – путь конструктора."""
+    if "·" in p["sku_name"]:
+        return html.escape(p["sku_name"])
+    return f"{html.escape(p['sku_code'])} {html.escape(short_name(p['sku_name']).replace(' филе', ''))}"
+
+
+def pair_text(p: dict) -> str:
+    return (f"<b>{gp_title(p)}</b>\nСырьё: {html.escape(raw_label(p['raw_name'], p['raw_code']))}\n"
+            f"Выход {fmt(p['yield_pct'], 1)} %")
+
+
 def calc_text(p: dict, price: float, st: dict) -> str:
     y = p["yield_pct"] / 100
     raw = price / y
     total = raw + st["cost_pack"] + st["cost_labor"]
     lines = [
-        f"<b>{html.escape(p['sku_code'])} {html.escape(p['sku_name'])}</b>",
-        f"Сырьё ({head(p['raw_name'])}): {html.escape(p['raw_code'])} {html.escape(p['raw_name'])}",
-        f"Выход {fmt(p['yield_pct'], 2)} % ({html.escape(p['src'])})",
+        pair_text(p),
         "",
-        f"Сырьё {fmt(price, 2)} ÷ {fmt(y, 4)} = {fmt(raw, 2)} ₽/кг",
-        f"Упаковка и добавки {fmt(st['cost_pack'], 2)} ₽/кг",
+        f"Сырьё {fmt(price, 0)} ₽ → {fmt(raw, 2)} ₽/кг ГП",
+        f"Упаковка {fmt(st['cost_pack'], 2)} ₽/кг",
         f"Работа {fmt(st['cost_labor'], 2)} ₽/кг",
         f"<b>Себестоимость {fmt(total, 2)} ₽/кг</b>",
     ]
@@ -208,7 +218,7 @@ COUNTRIES = ("Мурманск", "Карелия", "Осетия", "Турция
              "Фареры", "Норвегия", "Казахстан")
 
 
-def raw_btn(name: str, y: float, code: str = "") -> str:
+def raw_label(name: str, code: str = "") -> str:
     """Кнопка сырья: «40156 СГ ОХЛ 4-5 МРМ · 71,0 %» – чтобы влезало в кнопку телефона."""
     n = name or ""
     tag = head(n)
@@ -221,7 +231,11 @@ def raw_btn(name: str, y: float, code: str = "") -> str:
     else:
         # вид уже выбран – вместо «Лосось атл. (сёмга)» код сырья: одинаковые по описанию партии различимы
         label = " ".join(x for x in (tag, st, re.sub(r"\.0\b", "", size.group(0).replace(" ", "")) if size else "", country) if x)
-    return f"{code} {label} · {fmt(y, 1)} %"
+    return f"{code} {label}".strip()
+
+
+def raw_btn(name: str, y: float, code: str = "") -> str:
+    return f"{raw_label(name, code)} · {fmt(y, 1)} %"
 
 
 def register(app, owner_id: int) -> None:
@@ -406,8 +420,7 @@ def register(app, owner_id: int) -> None:
             context.user_data["cc"] = ps[0]
             p = ps[0]
             await cq.message.reply_text(
-                f"{html.escape(p['sku_name'])}\nСырьё ({head(p['raw_name'])}) {html.escape(p['raw_name'])}, "
-                f"выход {fmt(p['yield_pct'], 2)} % ({html.escape(p['src'])})\n\n<b>{ASK}</b> Ответьте числом.",
+                f"{pair_text(p)}\n\n<b>{ASK}</b> Ответьте числом.",
                 parse_mode="HTML", reply_markup=ForceReply(selective=True))
             return
         parts = cq.data.split(":", 3)
@@ -422,8 +435,7 @@ def register(app, owner_id: int) -> None:
         context.user_data["cc"] = rows[0]
         p = rows[0]
         await cq.message.reply_text(
-            f"{html.escape(p['sku_name'])}\nСырьё ({head(p['raw_name'])}) {html.escape(p['raw_name'])}, "
-            f"выход {fmt(p['yield_pct'], 2)} %\n\n<b>{ASK}</b> Ответьте числом.",
+            f"{pair_text(p)}\n\n<b>{ASK}</b> Ответьте числом.",
             parse_mode="HTML", reply_markup=ForceReply(selective=True))
 
     async def reply_calc(update: Update, context: ContextTypes.DEFAULT_TYPE, price: float):
