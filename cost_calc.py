@@ -32,6 +32,8 @@ log = logging.getLogger("cost_calc")
 
 DEFAULTS = {"cost_pack": 34.0, "cost_labor": 53.5}
 ASK = "Цена сырья, ₽/кг?"
+ASK_SKU = "Какая ГП? Код или слово из названия."
+PIN_KB = InlineKeyboardMarkup([[InlineKeyboardButton("Себестоимость ГП", callback_data="cc:go")]])
 MAX_BTNS = 25
 
 
@@ -138,6 +140,10 @@ def register(app, owner_id: int) -> None:
         if re.fullmatch(r"[\d.,]+", arg) and context.user_data.get("cc"):
             await reply_calc(update, context, float(arg.replace(",", ".")))
             return
+        if arg.lower() == "кнопка":
+            await update.effective_message.reply_text(
+                "Калькулятор себестоимости. Закрепите это сообщение.", reply_markup=PIN_KB)
+            return
         if not arg:
             st = await settings()
             await update.effective_message.reply_text(
@@ -145,6 +151,9 @@ def register(app, owner_id: int) -> None:
                 f"Сейчас: упаковка и добавки {fmt(st['cost_pack'], 2)} ₽/кг, работа {fmt(st['cost_labor'], 2)} ₽/кг.\n"
                 "Поменять: /cost упаковка 34 или /cost работа 53,5.")
             return
+        await search(update.effective_message, arg)
+
+    async def search(msg, arg: str):
         rows = await q(PAIRS_SQL)
         words = arg.lower().split()
         skus: dict[str, str] = {}
@@ -153,15 +162,15 @@ def register(app, owner_id: int) -> None:
             if all(w in hay for w in words):
                 skus[r["sku_code"]] = r["sku_name"]
         if not skus:
-            await update.effective_message.reply_text("Не нашёл ГП с выходом в «Выходах». Попробуйте код или другое слово.")
+            await msg.reply_text("Не нашёл ГП с выходом в «Выходах». Попробуйте код или другое слово.")
             return
         if len(skus) == 1:
-            await show_raws(update.effective_message, next(iter(skus)), rows)
+            await show_raws(msg, next(iter(skus)), rows)
             return
         items = sorted(skus.items(), key=lambda x: x[1])[:MAX_BTNS]
         kb = [[InlineKeyboardButton(f"{c} {n}"[:60], callback_data=f"cc:s:{c}")] for c, n in items]
         more = f" (показаны {MAX_BTNS} из {len(skus)}, уточните запрос)" if len(skus) > MAX_BTNS else ""
-        await update.effective_message.reply_text("Выберите ГП" + more, reply_markup=InlineKeyboardMarkup(kb))
+        await msg.reply_text("Выберите ГП" + more, reply_markup=InlineKeyboardMarkup(kb))
 
     async def show_raws(msg, sku: str, rows=None):
         rows = rows or await q(PAIRS_SQL)
@@ -183,6 +192,9 @@ def register(app, owner_id: int) -> None:
             await cq.answer()
             return
         await cq.answer()
+        if cq.data == "cc:go":
+            await cq.message.reply_text(ASK_SKU, reply_markup=ForceReply(selective=True))
+            return
         parts = cq.data.split(":", 3)
         if parts[1] == "s":
             await show_raws(cq.message, parts[2])
@@ -214,8 +226,12 @@ def register(app, owner_id: int) -> None:
     async def on_reply(update: Update, context: ContextTypes.DEFAULT_TYPE):
         msg = update.effective_message
         rt = msg.reply_to_message
-        if not (_owner(update, owner_id) and rt and rt.from_user and rt.from_user.is_bot and rt.text
-                and (ASK in rt.text or "Себестоимость" in rt.text) and context.user_data.get("cc")):
+        if not (_owner(update, owner_id) and rt and rt.from_user and rt.from_user.is_bot and rt.text):
+            return
+        if ASK_SKU in rt.text:
+            await search(msg, (msg.text or "").strip())
+            raise ApplicationHandlerStop
+        if not ((ASK in rt.text or "Себестоимость" in rt.text) and context.user_data.get("cc")):
             return
         t = (msg.text or "").strip().replace(" ", "").replace("₽", "")
         if not re.fullmatch(r"[\d.,]+", t):
@@ -226,6 +242,6 @@ def register(app, owner_id: int) -> None:
     # Кириллица – через Regex: CommandHandler её не видит
     app.add_handler(CommandHandler("cost", cmd))
     app.add_handler(MessageHandler(filters.Regex(r"^/себес(\s|$|@)"), cmd))
-    app.add_handler(CallbackQueryHandler(on_btn, pattern=r"^cc:(s|r):"))
+    app.add_handler(CallbackQueryHandler(on_btn, pattern=r"^cc:(go$|s:|r:)"))
     # раньше остальных текстовых обработчиков, но только ответ собственника числом на вопрос о цене
     app.add_handler(MessageHandler(filters.REPLY & filters.TEXT & ~filters.COMMAND, on_reply), group=-2)
