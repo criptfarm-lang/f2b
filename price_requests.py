@@ -201,7 +201,7 @@ async def _drop_cards(bot, row) -> None:
 _OPEN = ("pending", "awaiting_price", "calculating")
 
 
-def _batch_markup(rows: list[dict]) -> InlineKeyboardMarkup:
+def _batch_markup(rows: list[dict], owner: bool = False) -> InlineKeyboardMarkup:
     """Карточка запроса из нескольких позиций: по позиции «✅ N · цена» / «✏️ N другая»,
     решённая – одна кнопка-отметка; внизу «Согласовать всё», пока есть нерешённые.
     Исходный вид кнопок строит дашборд (quiz-game main._price_batch_markup)."""
@@ -212,7 +212,9 @@ def _batch_markup(rows: list[dict]) -> InlineKeyboardMarkup:
                                             callback_data=f"preq_done:{r['id']}")])
         else:
             kb.append([InlineKeyboardButton(f"✅ {n} · {_rub(r['price_requested'])}", callback_data=f"preq_ok:{r['id']}"),
-                       InlineKeyboardButton(f"✏️ {n} другая", callback_data=f"preq_other:{r['id']}")])
+                       InlineKeyboardButton(f"✏️ {n} другая", callback_data=f"preq_other:{r['id']}")]
+                      # копия собственника – калькулятор себестоимости (cost_calc, 12.12.2026)
+                      + ([InlineKeyboardButton(f"🧮 {n}", callback_data=f"cc:p:{r['id']}")] if owner else []))
     if any(r["status"] in _OPEN for r in rows):
         kb.append([InlineKeyboardButton("✅ Согласовать всё", callback_data=f"preq_all:{rows[0]['batch_id']}")])
     return InlineKeyboardMarkup(kb)
@@ -240,9 +242,9 @@ async def _refresh_cards(bot, row: dict) -> None:
             msgs = json.loads(msgs)
         except Exception:
             msgs = []
-    kb = _batch_markup(grp)
     for m in msgs:
         try:
+            kb = _batch_markup(grp, int(m["chat_id"]) == _owner_id())
             await bot.edit_message_reply_markup(chat_id=m["chat_id"], message_id=m["message_id"], reply_markup=kb)
         except Exception as e:
             logger.warning("price request %s: кнопки карточки не обновлены (%r)", row["id"], e)

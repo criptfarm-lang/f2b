@@ -162,6 +162,8 @@ def calc_text(p: dict, price: float, st: dict) -> str:
         lines.append(f"<b>{fmt(total * p['unit_kg'], 0)} ₽/шт</b> ({fmt(p['unit_kg'], 3)} кг)")
     # наценки от себестоимости до округления, итог – до рубля (собственник 12.12.2026)
     lines += [f"+ {m} % = {fmt(total * (1 + m / 100), 0)} ₽/кг" for m in MARKUPS]
+    if p.get("req_price"):
+        lines.append(f"Запрошено {fmt(p['req_price'], 0)} ₽/кг = {(p['req_price'] / total - 1) * 100:+.1f} % к себестоимости".replace(".", ","))
     lines += [
         "________",
         html.escape(name),
@@ -401,6 +403,7 @@ def register(app, owner_id: int) -> None:
         await cq.answer()
         if cq.data == "cc:go":
             context.user_data["ccf"] = []
+            context.user_data.pop("ccreq", None)
             # закреплённая кнопка не трогается – конструктор новым сообщением; «заново» внутри – на месте
             await build(cq.message, context, edit=True)   # send() правит только свои сообщения
             return
@@ -422,6 +425,20 @@ def register(app, owner_id: int) -> None:
             else:
                 context.user_data.setdefault("ccf", []).append((opts[i], False))
             await build(cq.message, context, edit=True)
+            return
+        if cq.data.startswith("cc:p:"):
+            # из карточки согласования цены: ГП и запрошенная цена – из запроса
+            rq = await q("SELECT sku_code, price_requested FROM price_requests WHERE id = %s", (int(cq.data[5:]),))
+            if not rq:
+                await cq.message.reply_text("Запрос цены не найден.")
+                return
+            sku = rq[0]["sku_code"]
+            rows = await q(PAIRS_SQL)
+            if not any(r["sku_code"] == sku for r in rows):
+                await cq.message.reply_text(f"{sku}: нет выхода во вкладке «Выходы» – калькулятор не считает (перепродажа или новая позиция).")
+                return
+            context.user_data["ccreq"] = {"sku": sku, "price": float(rq[0]["price_requested"] or 0)}
+            await show_raws(cq.message, sku, rows)
             return
         if cq.data.startswith("cc:g:"):
             skus = context.user_data.get("ccg") or []
@@ -445,8 +462,11 @@ def register(app, owner_id: int) -> None:
         if not rows:
             await cq.message.reply_text("Пара пропала из «Выходов», выберите заново.")
             return
-        context.user_data["cc"] = rows[0]
-        p = rows[0]
+        p = dict(rows[0])
+        req = context.user_data.get("ccreq") or {}
+        if req.get("sku") == sku and req.get("price"):
+            p["req_price"] = req["price"]
+        context.user_data["cc"] = p
         await cq.message.reply_text(
             f"{pair_text(p)}\n\n<b>{ASK}</b> Ответьте числом.",
             parse_mode="HTML", reply_markup=ForceReply(selective=True))
@@ -482,6 +502,6 @@ def register(app, owner_id: int) -> None:
     # Кириллица – через Regex: CommandHandler её не видит
     app.add_handler(CommandHandler("cost", cmd))
     app.add_handler(MessageHandler(filters.Regex(r"^/себес(\s|$|@)"), cmd))
-    app.add_handler(CallbackQueryHandler(on_btn, pattern=r"^cc:(go$|b$|f:\d+$|s:|r:|g:)"))
+    app.add_handler(CallbackQueryHandler(on_btn, pattern=r"^cc:(go$|b$|f:\d+$|s:|r:|g:|p:\d+$)"))
     # раньше остальных текстовых обработчиков, но только ответ собственника числом на вопрос о цене
     app.add_handler(MessageHandler(filters.REPLY & filters.TEXT & ~filters.COMMAND, on_reply), group=-2)
