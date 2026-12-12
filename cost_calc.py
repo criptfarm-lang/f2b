@@ -184,6 +184,46 @@ def attrs(name: str) -> dict:
     return {"vid": vid, "obr": obr, "sost": sost, "raz": raz}
 
 
+# Сообщения конструктора, которые можно править на месте. Чужие (закреплённая кнопка, ответы) не трогаем:
+# правка закреплённого сообщения превращала его в экран выбора сырья (12.12.2026).
+_OWN: set[int] = set()
+
+
+async def send(msg, text: str, kb, edit: bool) -> None:
+    if edit and msg.message_id in _OWN:
+        await msg.edit_text(text, parse_mode="HTML", reply_markup=kb)
+        return
+    new = await msg.reply_text(text, parse_mode="HTML", reply_markup=kb)
+    _OWN.add(new.message_id)
+
+
+def short_name(name: str) -> str:
+    """Короткое название ГП для заголовка: «Лосось филе с/с ЗАМ Трим ПР»."""
+    t = re.sub(r"Пищевая рыбная продукция холод\. копчения заморож\.|Солёная пищевая рыбная продукция\.", "", name or "", flags=re.I)
+    t = re.sub(r"\(с[её]мга\)|\bатл\.|\d[\d.,]*\s*-\s*[\d.,]+\s*(кг|гр)\.?|ЗАМОРОЖ\.?", lambda m: "ЗАМ" if m.group(0).upper().startswith("ЗАМ") else "", t, flags=re.I)
+    return re.sub(r"\s*,\s*", " ", re.sub(r"\s{2,}", " ", t)).strip(" ,.")
+
+
+COUNTRIES = ("Мурманск", "Карелия", "Осетия", "Турция", "Иран", "Чили", "Китай", "Армения", "Черное Море", "Чёрное море",
+             "Фареры", "Норвегия", "Казахстан")
+
+
+def raw_btn(name: str, y: float, code: str = "") -> str:
+    """Кнопка сырья: «40156 СГ ОХЛ 4-5 МРМ · 71,0 %» – чтобы влезало в кнопку телефона."""
+    n = name or ""
+    tag = head(n)
+    st = "ОХЛ" if re.search(r"ОХЛ", n, re.I) else "СМ" if re.search(r"\bСМ\b|с/м", n, re.I) else ""
+    size = re.search(r"\d[\d.,]*\s*-\s*\d[\d.,]*|\d[\d.,]*\s*\+", n)
+    country = next((c for c in COUNTRIES if c.lower() in n.lower()), "")
+    country = {"Мурманск": "МРМ", "Черное Море": "Черн.море", "Чёрное море": "Черн.море"}.get(country, country)
+    if tag == "другое":
+        label = short_name(n).replace(" филе", "").replace(" - ", " ")[:20].strip()
+    else:
+        # вид уже выбран – вместо «Лосось атл. (сёмга)» код сырья: одинаковые по описанию партии различимы
+        label = " ".join(x for x in (tag, st, re.sub(r"\.0\b", "", size.group(0).replace(" ", "")) if size else "", country) if x)
+    return f"{code} {label} · {fmt(y, 1)} %"
+
+
 def register(app, owner_id: int) -> None:
     async def cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if not _owner(update, owner_id):
@@ -230,9 +270,9 @@ def register(app, owner_id: int) -> None:
             await show_raws(msg, next(iter(skus)), rows)
             return
         items = sorted(skus.items(), key=lambda x: x[1])[:MAX_BTNS]
-        kb = [[InlineKeyboardButton(f"{c} {n}"[:60], callback_data=f"cc:s:{c}")] for c, n in items]
+        kb = [[InlineKeyboardButton(f"{c} {short_name(n)}"[:60], callback_data=f"cc:s:{c}")] for c, n in items]
         more = f" (показаны {MAX_BTNS} из {len(skus)}, уточните запрос)" if len(skus) > MAX_BTNS else ""
-        await msg.reply_text("Выберите ГП" + more, reply_markup=InlineKeyboardMarkup(kb))
+        await send(msg, "Выберите ГП" + more, InlineKeyboardMarkup(kb), False)
 
     async def show_raws(msg, sku: str, rows=None, edit: bool = False):
         rows = rows or await q(PAIRS_SQL)
@@ -243,14 +283,11 @@ def register(app, owner_id: int) -> None:
         order = {"СГ": 0, "БГ": 1, "другое": 2}
         ps.sort(key=lambda r: (order[head(r["raw_name"])], r["raw_name"]))
         kb = [[InlineKeyboardButton(
-            f"{head(r['raw_name'])} · {short_raw(r['raw_name'])} · {fmt(r['yield_pct'], 1)} %",
+            raw_btn(r['raw_name'], r['yield_pct'], r['raw_code']),
             callback_data=f"cc:r:{sku}:{r['raw_code']}")] for r in ps[:MAX_BTNS]]
         kb.append([InlineKeyboardButton("« назад", callback_data="cc:b"), InlineKeyboardButton("заново", callback_data="cc:go")])
-        text = f"<b>{html.escape(sku)} {html.escape(ps[0]['sku_name'])}</b>\nИз какого сырья?"
-        if edit:
-            await msg.edit_text(text, parse_mode="HTML", reply_markup=InlineKeyboardMarkup(kb))
-        else:
-            await msg.reply_text(text, parse_mode="HTML", reply_markup=InlineKeyboardMarkup(kb))
+        text = f"<b>{html.escape(sku)} {html.escape(short_name(ps[0]['sku_name']))}</b>\nИз какого сырья?"
+        await send(msg, text, InlineKeyboardMarkup(kb), edit)
 
     async def build(msg, context, edit: bool):
         """Шаг конструктора: кнопки следующего признака только из оставшихся ГП; один вариант – пропуск."""
@@ -288,10 +325,7 @@ def register(app, owner_id: int) -> None:
             kb.append(nav + [InlineKeyboardButton("заново", callback_data="cc:go")])
             text = (f"<b>Себестоимость ГП</b>\n{html.escape(path)}\n\n" if path else "<b>Себестоимость ГП</b>\n\n") + f"{title}?"
             context.user_data["ccopts"] = opts
-            if edit:
-                await msg.edit_text(text, parse_mode="HTML", reply_markup=InlineKeyboardMarkup(kb))
-            else:
-                await msg.reply_text(text, parse_mode="HTML", reply_markup=InlineKeyboardMarkup(kb))
+            await send(msg, text, InlineKeyboardMarkup(kb), edit)
             return
         context.user_data["ccopts"] = []
         if not left:
@@ -324,13 +358,13 @@ def register(app, owner_id: int) -> None:
     async def show_group(msg, skus, rows, path, edit):
         ps = group_pairs(skus, rows)
         kb = [[InlineKeyboardButton(
-            f"{head(r['raw_name'])} · {short_raw(r['raw_name'])} · {fmt(r['yield_pct'], 1)} %",
+            raw_btn(r['raw_name'], r['yield_pct'], r['raw_code']),
             callback_data=f"cc:g:{r['raw_code']}")] for r in ps[:MAX_BTNS]]
         kb.append([InlineKeyboardButton("« назад", callback_data="cc:b"), InlineKeyboardButton("заново", callback_data="cc:go")])
         names = {r["sku_code"]: r["sku_name"] for r in rows}
-        lst = "\n".join(f"{c} {html.escape(names[c])}" for c in skus[:10])
+        lst = "\n".join(f"{c} {html.escape(short_name(names[c]))}" for c in skus[:10])
         text = f"<b>{html.escape(path)}</b>\n{lst}\n\nИз какого сырья?"
-        await (msg.edit_text if edit else msg.reply_text)(text, parse_mode="HTML", reply_markup=InlineKeyboardMarkup(kb))
+        await send(msg, text, InlineKeyboardMarkup(kb), edit)
 
     async def on_btn(update: Update, context: ContextTypes.DEFAULT_TYPE):
         cq = update.callback_query
@@ -341,7 +375,7 @@ def register(app, owner_id: int) -> None:
         if cq.data == "cc:go":
             context.user_data["ccf"] = []
             # закреплённая кнопка не трогается – конструктор новым сообщением; «заново» внутри – на месте
-            await build(cq.message, context, edit=cq.message.text != PIN_TEXT)
+            await build(cq.message, context, edit=True)   # send() правит только свои сообщения
             return
         if cq.data == "cc:b":
             ch = context.user_data.get("ccf", [])
