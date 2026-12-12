@@ -151,6 +151,30 @@ def pair_text(p: dict) -> str:
             f"Выход {fmt(p['yield_pct'], 1)} %")
 
 
+def total_cost(p: dict, price: float, st: dict) -> float:
+    return price / (p["yield_pct"] / 100) + st["cost_pack"] + st["cost_labor"]
+
+
+def approve_kb(p: dict, price: float, st: dict):
+    """Из карточки запроса цены – сразу кнопки согласования (собственник 12.12.2026):
+    цена запроса, цены с наценками, своя цена (тот же ввод, что «✏️ Другая цена»)."""
+    rid = p.get("req_id")
+    if not rid:
+        return None
+    total = total_cost(p, price, st)
+    kb = [[InlineKeyboardButton(f"✅ {fmt(p['req_price'], 0)} (запрос)", callback_data=f"preq_ok:{rid}")]]
+    row = []
+    for m in MARKUPS:
+        v = round(total * (1 + m / 100))
+        row.append(InlineKeyboardButton(f"+{m} % · {fmt(v, 0)}", callback_data=f"preq_at:{rid}:{v}"))
+        if len(row) == 2:
+            kb.append(row); row = []
+    if row:
+        kb.append(row)
+    kb.append([InlineKeyboardButton("✏️ Своя цена", callback_data=f"preq_other:{rid}")])
+    return InlineKeyboardMarkup(kb)
+
+
 def calc_text(p: dict, price: float, st: dict) -> str:
     """Вид ответа задан собственником 12.12.2026: итог жирным сверху, под чертой – полные названия и расчёт."""
     y = p["yield_pct"] / 100
@@ -437,7 +461,8 @@ def register(app, owner_id: int) -> None:
             if not any(r["sku_code"] == sku for r in rows):
                 await cq.message.reply_text(f"{sku}: нет выхода во вкладке «Выходы» – калькулятор не считает (перепродажа или новая позиция).")
                 return
-            context.user_data["ccreq"] = {"sku": sku, "price": float(rq[0]["price_requested"] or 0)}
+            context.user_data["ccreq"] = {"sku": sku, "price": float(rq[0]["price_requested"] or 0),
+                                          "id": int(cq.data[5:])}
             await show_raws(cq.message, sku, rows)
             return
         if cq.data.startswith("cc:g:"):
@@ -466,6 +491,7 @@ def register(app, owner_id: int) -> None:
         req = context.user_data.get("ccreq") or {}
         if req.get("sku") == sku and req.get("price"):
             p["req_price"] = req["price"]
+            p["req_id"] = req.get("id")
         context.user_data["cc"] = p
         await cq.message.reply_text(
             f"{pair_text(p)}\n\n<b>{ASK}</b> Ответьте числом.",
@@ -481,7 +507,7 @@ def register(app, owner_id: int) -> None:
             return
         st = await settings()
         await update.effective_message.reply_text(calc_text(p, price, st), parse_mode="HTML",
-                                                  reply_markup=ForceReply(selective=True))
+                                                  reply_markup=approve_kb(p, price, st) or ForceReply(selective=True))
 
     async def on_reply(update: Update, context: ContextTypes.DEFAULT_TYPE):
         msg = update.effective_message

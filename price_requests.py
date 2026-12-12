@@ -391,6 +391,32 @@ async def handle_price_request_callback(update, context):
     """Кнопки светофора «ЗАПРОС ЦЕНЫ»: preq_ok:<id> / preq_other:<id> / preq_all:<batch> / preq_done:<id>."""
     query = update.callback_query
     uid = update.effective_user.id if update.effective_user else 0
+    if (query.data or "").startswith("preq_at:"):
+        # согласование по цене из калькулятора себестоимости (cost_calc, собственник 12.12.2026)
+        try:
+            _, sid, sprice = query.data.split(":")
+            req_id, price = int(sid), float(sprice)
+        except ValueError:
+            await query.answer()
+            return
+        row = _one("SELECT * FROM price_requests WHERE id=%s", (req_id,))
+        if not row or not _can_decide(uid, row):
+            await query.answer("Запрос не найден или решает не вы.", show_alert=True)
+            return
+        done = await _approve(context.bot, req_id, price, ("pending", "awaiting_price"), _decider_name(uid))
+        if not done:
+            await query.answer(f"Уже обработано: {row['status']}", show_alert=True)
+            return
+        await query.answer("Согласовано")
+        try:
+            await query.edit_message_reply_markup(reply_markup=None)
+        except Exception:
+            pass
+        await context.bot.send_message(
+            chat_id=query.message.chat_id,
+            text=f"✅ №{req_id} согласовано: {_rub(price)} ₽/кг, до {done['valid_until']:%d.%m} на один заказ. "
+                 f"Менеджер уведомлён.")
+        return
     try:
         action, sid = (query.data or "").split(":", 1)
         req_id = int(sid)
