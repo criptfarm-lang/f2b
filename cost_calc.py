@@ -78,6 +78,14 @@ def _hits(query: list[str], hay: list[str]) -> int:
     return sum(1 for w in query if any(h.startswith(w) for h in hay))
 
 
+def short_raw(name: str) -> str:
+    """Подпись сырья в кнопке: без «(сёмга)», «атл.», «кг.», «ОРД» – чтобы влез калибр и страна."""
+    t = re.sub(r"\(с[её]мга\)|\bатл\.|\bОРД\b|\bкг\.?", "", name or "", flags=re.I)
+    t = re.sub(r"\s*,\s*(,\s*)+", ", ", t)
+    t = re.sub(r"\s+,", ",", re.sub(r"\s{2,}", " ", t))
+    return t.strip(" ,.")[:44]
+
+
 def fmt(x: float, d: int = 1) -> str:
     s = f"{x:,.{d}f}".replace(",", " ").replace(".", ",")
     return s
@@ -156,7 +164,8 @@ KINDS = [("лосось", "ЛОСОСЬ"), ("семга", "ЛОСОСЬ"), ("ф�
          ("марлин", "МАРЛИН"), ("палтус", "ПАЛТУС"), ("скумбрия", "СКУМБРИЯ"), ("зубатка", "ЗУБАТКА"),
          ("кальмар", "КАЛЬМАР"), ("камбала", "КАМБАЛА")]
 RAZ_ORDER = ["ТРИМ А", "ТРИМ ПР", "ТРИМ Б", "ТРИМ С", "ТРИМ С Б/Ч", "ТРИМ Д", "ТРИМ Д Б/Ч", "ТРИМ Е"]
-STEPS = (("vid", "Вид"), ("obr", "Обработка"), ("sost", "Состояние"), ("raz", "Разделка"))
+# ОХЛ / СМ не выбираем (собственник 12.12.2026): одна норма – среднее выходов всех ГП группы из этого сырья
+STEPS = (("vid", "Вид"), ("obr", "Обработка"), ("raz", "Разделка"))
 
 
 def attrs(name: str) -> dict:
@@ -234,7 +243,7 @@ def register(app, owner_id: int) -> None:
         order = {"СГ": 0, "БГ": 1, "другое": 2}
         ps.sort(key=lambda r: (order[head(r["raw_name"])], r["raw_name"]))
         kb = [[InlineKeyboardButton(
-            f"{head(r['raw_name'])} · {r['raw_code']} {r['raw_name'][:32]} · {fmt(r['yield_pct'], 1)} %",
+            f"{head(r['raw_name'])} · {short_raw(r['raw_name'])} · {fmt(r['yield_pct'], 1)} %",
             callback_data=f"cc:r:{sku}:{r['raw_code']}")] for r in ps[:MAX_BTNS]]
         kb.append([InlineKeyboardButton("« назад", callback_data="cc:b"), InlineKeyboardButton("заново", callback_data="cc:go")])
         text = f"<b>{html.escape(sku)} {html.escape(ps[0]['sku_name'])}</b>\nИз какого сырья?"
@@ -285,16 +294,43 @@ def register(app, owner_id: int) -> None:
                 await msg.reply_text(text, parse_mode="HTML", reply_markup=InlineKeyboardMarkup(kb))
             return
         context.user_data["ccopts"] = []
-        if len(left) == 1:
-            await show_raws(msg, left[0], rows, edit=edit)
-            return
         if not left:
             await msg.reply_text("Таких ГП с выходом нет.")
             return
-        kb = [[InlineKeyboardButton(f"{c} {names[c]}"[:60], callback_data=f"cc:s:{c}")]
-              for c in sorted(left, key=lambda c: (-fr.get(c, 0), names[c]))[:MAX_BTNS]]
+        left.sort(key=lambda c: (-fr.get(c, 0), names[c]))
+        context.user_data["ccg"] = left
+        await show_group(msg, left, rows, " · ".join(v for v, _a in chosen), edit)
+
+    def group_pairs(skus: list[str], rows: list[dict], label: str = "") -> list[dict]:
+        """Пары группы по сырью: выход – среднее по ГП группы (ОХЛ и СМ вместе)."""
+        by: dict[str, list[dict]] = {}
+        for r in rows:
+            if r["sku_code"] in skus:
+                by.setdefault(r["raw_code"], []).append(r)
+        out = []
+        for raw, ps in by.items():
+            units = {p["unit_kg"] for p in ps}
+            y = sum(p["yield_pct"] for p in ps) / len(ps)
+            src = ps[0]["src"] if len(ps) == 1 else "среднее: " + ", ".join(
+                f"{p['sku_code']} {fmt(p['yield_pct'], 1)}" for p in ps)
+            out.append({"sku_code": ", ".join(p["sku_code"] for p in ps), "sku_name": ps[0]["sku_name"]
+                        if len(ps) == 1 else (label or ps[0]["sku_name"]) + " (ОХЛ и СМ, среднее)",
+                        "raw_code": raw, "raw_name": ps[0]["raw_name"], "yield_pct": y, "src": src,
+                        "unit_kg": units.pop() if len(units) == 1 else 1.0})
+        order = {"СГ": 0, "БГ": 1, "другое": 2}
+        out.sort(key=lambda r: (order[head(r["raw_name"])], r["raw_name"]))
+        return out
+
+    async def show_group(msg, skus, rows, path, edit):
+        ps = group_pairs(skus, rows)
+        kb = [[InlineKeyboardButton(
+            f"{head(r['raw_name'])} · {short_raw(r['raw_name'])} · {fmt(r['yield_pct'], 1)} %",
+            callback_data=f"cc:g:{r['raw_code']}")] for r in ps[:MAX_BTNS]]
         kb.append([InlineKeyboardButton("« назад", callback_data="cc:b"), InlineKeyboardButton("заново", callback_data="cc:go")])
-        await (msg.edit_text if edit else msg.reply_text)("Выберите ГП", reply_markup=InlineKeyboardMarkup(kb))
+        names = {r["sku_code"]: r["sku_name"] for r in rows}
+        lst = "\n".join(f"{c} {html.escape(names[c])}" for c in skus[:10])
+        text = f"<b>{html.escape(path)}</b>\n{lst}\n\nИз какого сырья?"
+        await (msg.edit_text if edit else msg.reply_text)(text, parse_mode="HTML", reply_markup=InlineKeyboardMarkup(kb))
 
     async def on_btn(update: Update, context: ContextTypes.DEFAULT_TYPE):
         cq = update.callback_query
@@ -325,6 +361,20 @@ def register(app, owner_id: int) -> None:
             else:
                 context.user_data.setdefault("ccf", []).append((opts[i], False))
             await build(cq.message, context, edit=True)
+            return
+        if cq.data.startswith("cc:g:"):
+            skus = context.user_data.get("ccg") or []
+            label = " · ".join(v for v, _a in context.user_data.get("ccf", []))
+            ps = [p for p in group_pairs(skus, await q(PAIRS_SQL), label) if p["raw_code"] == cq.data[5:]]
+            if not ps:
+                await cq.message.reply_text("Выберите заново.")
+                return
+            context.user_data["cc"] = ps[0]
+            p = ps[0]
+            await cq.message.reply_text(
+                f"{html.escape(p['sku_name'])}\nСырьё ({head(p['raw_name'])}) {html.escape(p['raw_name'])}, "
+                f"выход {fmt(p['yield_pct'], 2)} % ({html.escape(p['src'])})\n\n<b>{ASK}</b> Ответьте числом.",
+                parse_mode="HTML", reply_markup=ForceReply(selective=True))
             return
         parts = cq.data.split(":", 3)
         if parts[1] == "s":
@@ -373,6 +423,6 @@ def register(app, owner_id: int) -> None:
     # Кириллица – через Regex: CommandHandler её не видит
     app.add_handler(CommandHandler("cost", cmd))
     app.add_handler(MessageHandler(filters.Regex(r"^/себес(\s|$|@)"), cmd))
-    app.add_handler(CallbackQueryHandler(on_btn, pattern=r"^cc:(go$|b$|f:\d+$|s:|r:)"))
+    app.add_handler(CallbackQueryHandler(on_btn, pattern=r"^cc:(go$|b$|f:\d+$|s:|r:|g:)"))
     # раньше остальных текстовых обработчиков, но только ответ собственника числом на вопрос о цене
     app.add_handler(MessageHandler(filters.REPLY & filters.TEXT & ~filters.COMMAND, on_reply), group=-2)
