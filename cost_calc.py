@@ -1,0 +1,231 @@
+"""Калькулятор себестоимости ГП в боте «Эф» (собственник 12.12.2026).
+
+/cost <код или часть названия ГП> → кнопки ГП → кнопки сырья (СГ / БГ / другое, с плановым
+выходом пары) → цена сырья ответом на сообщение (или /cost 650) → себестоимость ₽/кг.
+
+Выход – пара «ГП + сырьё» из вкладки «Выходы» prod.f2b.group: утверждённая норма
+(production.yield_norms), иначе расчётная по выпускам (production.plan_yield_pair).
+Выход берём только у той пары, которую выбрал собственник: СГ и БГ не смешиваем
+(у рыбы без головы выход филе выше).
+Упаковка с добавками и работа – одно число на все позиции (bot_settings cost_pack / cost_labor):
+34 ₽/кг – средняя упаковка с добавками по техоперациям МС 12.11–12.12.2026 на кг ГП,
+53,5 ₽/кг – ставка работы, как в дашборде цен (price_approval.processing).
+Только собственник. План: plans/2026-12-12-калькулятор-себестоимости-в-боте.md
+"""
+from __future__ import annotations
+
+import asyncio
+import html
+import logging
+import os
+import re
+
+import psycopg2
+import psycopg2.extras
+from telegram import ForceReply, InlineKeyboardButton, InlineKeyboardMarkup, Update
+from telegram.ext import (ApplicationHandlerStop, CallbackQueryHandler, CommandHandler,
+                          ContextTypes, MessageHandler, filters)
+
+from database import CONNECT_TIMEOUT_SEC
+
+log = logging.getLogger("cost_calc")
+
+DEFAULTS = {"cost_pack": 34.0, "cost_labor": 53.5}
+ASK = "Цена сырья, ₽/кг?"
+MAX_BTNS = 25
+
+
+def _q(sql: str, args=(), write: bool = False):
+    conn = psycopg2.connect(os.environ["DATABASE_URL"], connect_timeout=CONNECT_TIMEOUT_SEC)
+    try:
+        with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+            cur.execute(sql, args)
+            rows = cur.fetchall() if cur.description else []
+        if write:
+            conn.commit()
+        return rows
+    finally:
+        conn.close()
+
+
+async def q(sql: str, args=(), write: bool = False):
+    return await asyncio.to_thread(_q, sql, args, write)
+
+
+def head(name: str) -> str:
+    """СГ – с головой (ПСГ, СГ), БГ – без головы (ПБГ, БГ, б/г); иначе – лоин, филе и т.п."""
+    n = (name or "").upper()
+    if re.search(r"(^|[^А-ЯЁ])П?БГ([^А-ЯЁ]|$)|Б/Г", n):
+        return "БГ"
+    if re.search(r"(^|[^А-ЯЁ])П?СГ([^А-ЯЁ]|$)|С/Г", n):
+        return "СГ"
+    return "другое"
+
+
+def fmt(x: float, d: int = 1) -> str:
+    s = f"{x:,.{d}f}".replace(",", " ").replace(".", ",")
+    return s
+
+
+PAIRS_SQL = """
+    WITH p AS (
+        SELECT sku_code, raw_code, yield_pct, 'утв.: ' || COALESCE(author, '') || ' '
+               || to_char(updated_at, 'DD.MM.YYYY') src, 1 pr
+          FROM production.yield_norms WHERE sku_code <> 'ORDERS'
+        UNION ALL
+        SELECT sku_code, raw_sku_code, yield_pct * COALESCE(NULLIF(c.unit_kg, 0), 1),
+               'факт выпусков МС', 2
+          FROM production.plan_yield_pair y LEFT JOIN production.ms_catalog c ON c.code = y.sku_code
+         WHERE ops NOT LIKE 'утверждено%%' AND raw_sku_code <> ''),
+    b AS (SELECT DISTINCT ON (sku_code, raw_code) * FROM p ORDER BY sku_code, raw_code, pr)
+    SELECT b.sku_code, b.raw_code, b.yield_pct::float yield_pct, b.src,
+           COALESCE(c.name, b.sku_code) sku_name, COALESCE(rc.name, b.raw_code) raw_name,
+           COALESCE(NULLIF(c.unit_kg, 0), 1)::float unit_kg
+      FROM b LEFT JOIN production.ms_catalog c ON c.code = b.sku_code
+             LEFT JOIN production.ms_catalog rc ON rc.code = b.raw_code
+     WHERE b.yield_pct > 0 AND NOT COALESCE(c.archived, false)"""
+
+
+async def settings() -> dict:
+    rows = await q("SELECT key, value FROM bot_settings WHERE key = ANY(%s)", (list(DEFAULTS),))
+    out = dict(DEFAULTS)
+    for r in rows:
+        try:
+            out[r["key"]] = float(str(r["value"]).replace(",", "."))
+        except ValueError:
+            pass
+    return out
+
+
+def _owner(update: Update, owner_id: int) -> bool:
+    return bool(update.effective_user and update.effective_user.id == owner_id)
+
+
+def calc_text(p: dict, price: float, st: dict) -> str:
+    y = p["yield_pct"] / 100
+    raw = price / y
+    total = raw + st["cost_pack"] + st["cost_labor"]
+    lines = [
+        f"<b>{html.escape(p['sku_code'])} {html.escape(p['sku_name'])}</b>",
+        f"Сырьё ({head(p['raw_name'])}): {html.escape(p['raw_code'])} {html.escape(p['raw_name'])}",
+        f"Выход {fmt(p['yield_pct'], 2)} % ({html.escape(p['src'])})",
+        "",
+        f"Сырьё {fmt(price, 2)} ÷ {fmt(y, 4)} = {fmt(raw, 2)} ₽/кг",
+        f"Упаковка и добавки {fmt(st['cost_pack'], 2)} ₽/кг",
+        f"Работа {fmt(st['cost_labor'], 2)} ₽/кг",
+        f"<b>Себестоимость {fmt(total, 2)} ₽/кг</b>",
+    ]
+    if p["unit_kg"] != 1:
+        lines.append(f"<b>{fmt(total * p['unit_kg'], 2)} ₽/шт</b> ({fmt(p['unit_kg'], 3)} кг)")
+    lines.append("\nДругая цена – ответьте на это сообщение числом.")
+    return "\n".join(lines)
+
+
+def register(app, owner_id: int) -> None:
+    async def cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+        if not _owner(update, owner_id):
+            return
+        text = update.effective_message.text or ""
+        arg = text.split(maxsplit=1)[1].strip() if len(text.split(maxsplit=1)) > 1 else ""
+        m = re.fullmatch(r"(упаковка|работа)\s+([\d.,]+)", arg, re.I)
+        if m:
+            key = "cost_pack" if m.group(1).lower() == "упаковка" else "cost_labor"
+            v = float(m.group(2).replace(",", "."))
+            await q("INSERT INTO bot_settings (key, value) VALUES (%s, %s) "
+                    "ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value", (key, str(v)), write=True)
+            await update.effective_message.reply_text(f"Записал: {m.group(1).lower()} {fmt(v, 2)} ₽/кг.")
+            return
+        if re.fullmatch(r"[\d.,]+", arg) and context.user_data.get("cc"):
+            await reply_calc(update, context, float(arg.replace(",", ".")))
+            return
+        if not arg:
+            st = await settings()
+            await update.effective_message.reply_text(
+                "Себестоимость ГП: /cost <код или часть названия>, например /cost трим д.\n"
+                f"Сейчас: упаковка и добавки {fmt(st['cost_pack'], 2)} ₽/кг, работа {fmt(st['cost_labor'], 2)} ₽/кг.\n"
+                "Поменять: /cost упаковка 34 или /cost работа 53,5.")
+            return
+        rows = await q(PAIRS_SQL)
+        words = arg.lower().split()
+        skus: dict[str, str] = {}
+        for r in rows:
+            hay = f"{r['sku_code']} {r['sku_name']}".lower()
+            if all(w in hay for w in words):
+                skus[r["sku_code"]] = r["sku_name"]
+        if not skus:
+            await update.effective_message.reply_text("Не нашёл ГП с выходом в «Выходах». Попробуйте код или другое слово.")
+            return
+        if len(skus) == 1:
+            await show_raws(update.effective_message, next(iter(skus)), rows)
+            return
+        items = sorted(skus.items(), key=lambda x: x[1])[:MAX_BTNS]
+        kb = [[InlineKeyboardButton(f"{c} {n}"[:60], callback_data=f"cc:s:{c}")] for c, n in items]
+        more = f" (показаны {MAX_BTNS} из {len(skus)}, уточните запрос)" if len(skus) > MAX_BTNS else ""
+        await update.effective_message.reply_text("Выберите ГП" + more, reply_markup=InlineKeyboardMarkup(kb))
+
+    async def show_raws(msg, sku: str, rows=None):
+        rows = rows or await q(PAIRS_SQL)
+        ps = [r for r in rows if r["sku_code"] == sku]
+        if not ps:
+            await msg.reply_text("По этой ГП нет выходов.")
+            return
+        order = {"СГ": 0, "БГ": 1, "другое": 2}
+        ps.sort(key=lambda r: (order[head(r["raw_name"])], r["raw_name"]))
+        kb = [[InlineKeyboardButton(
+            f"{head(r['raw_name'])} · {r['raw_code']} {r['raw_name'][:32]} · {fmt(r['yield_pct'], 1)} %",
+            callback_data=f"cc:r:{sku}:{r['raw_code']}")] for r in ps[:MAX_BTNS]]
+        await msg.reply_text(f"<b>{html.escape(sku)} {html.escape(ps[0]['sku_name'])}</b>\nИз какого сырья?",
+                             parse_mode="HTML", reply_markup=InlineKeyboardMarkup(kb))
+
+    async def on_btn(update: Update, context: ContextTypes.DEFAULT_TYPE):
+        cq = update.callback_query
+        if not _owner(update, owner_id):
+            await cq.answer()
+            return
+        await cq.answer()
+        parts = cq.data.split(":", 3)
+        if parts[1] == "s":
+            await show_raws(cq.message, parts[2])
+            return
+        sku, raw = parts[2], parts[3]
+        rows = [r for r in await q(PAIRS_SQL) if r["sku_code"] == sku and r["raw_code"] == raw]
+        if not rows:
+            await cq.message.reply_text("Пара пропала из «Выходов», выберите заново.")
+            return
+        context.user_data["cc"] = rows[0]
+        p = rows[0]
+        await cq.message.reply_text(
+            f"{html.escape(p['sku_name'])}\nСырьё ({head(p['raw_name'])}) {html.escape(p['raw_name'])}, "
+            f"выход {fmt(p['yield_pct'], 2)} %\n\n<b>{ASK}</b> Ответьте числом.",
+            parse_mode="HTML", reply_markup=ForceReply(selective=True))
+
+    async def reply_calc(update: Update, context: ContextTypes.DEFAULT_TYPE, price: float):
+        p = context.user_data.get("cc")
+        if not p:
+            await update.effective_message.reply_text("Сначала выберите ГП: /cost <название>.")
+            return
+        if price <= 0:
+            await update.effective_message.reply_text("Цена – больше нуля.")
+            return
+        st = await settings()
+        await update.effective_message.reply_text(calc_text(p, price, st), parse_mode="HTML",
+                                                  reply_markup=ForceReply(selective=True))
+
+    async def on_reply(update: Update, context: ContextTypes.DEFAULT_TYPE):
+        msg = update.effective_message
+        rt = msg.reply_to_message
+        if not (_owner(update, owner_id) and rt and rt.from_user and rt.from_user.is_bot and rt.text
+                and (ASK in rt.text or "Себестоимость" in rt.text) and context.user_data.get("cc")):
+            return
+        t = (msg.text or "").strip().replace(" ", "").replace("₽", "")
+        if not re.fullmatch(r"[\d.,]+", t):
+            return
+        await reply_calc(update, context, float(t.replace(",", ".")))
+        raise ApplicationHandlerStop
+
+    # Кириллица – через Regex: CommandHandler её не видит
+    app.add_handler(CommandHandler("cost", cmd))
+    app.add_handler(MessageHandler(filters.Regex(r"^/себес(\s|$|@)"), cmd))
+    app.add_handler(CallbackQueryHandler(on_btn, pattern=r"^cc:(s|r):"))
+    # раньше остальных текстовых обработчиков, но только ответ собственника числом на вопрос о цене
+    app.add_handler(MessageHandler(filters.REPLY & filters.TEXT & ~filters.COMMAND, on_reply), group=-2)

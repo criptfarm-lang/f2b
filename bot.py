@@ -6757,6 +6757,8 @@ def main():
         "/pdz_nopay",
         # владелец: опрос менеджеров по образцам и сводка (owner-гейт внутри)
         "/samples_ask", "/samples_summary",
+        # владелец: калькулятор себестоимости ГП (owner-гейт внутри, 12.12.2026)
+        "/cost", "/себес",
     }
 
     async def _commands_disabled(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -7215,6 +7217,10 @@ def main():
 
     app.add_handler(CommandHandler("samples_ask", cmd_samples_ask))
     app.add_handler(CommandHandler("samples_summary", cmd_samples_summary))
+
+    # ─── Калькулятор себестоимости ГП (план 2026-12-12-калькулятор-себестоимости-в-боте) ───
+    import cost_calc as _cc
+    _cc.register(app, OWNER_CHAT_ID)
 
     # ─── Алармы amoCRM ───────────────────────────────────────────────────────
     app.add_handler(CommandHandler("myamoid", leads_only(lambda u, c: cmd_myamoid(u, c, db))))
