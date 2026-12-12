@@ -452,18 +452,37 @@ def register(app, owner_id: int) -> None:
             return
         if cq.data.startswith("cc:p:"):
             # из карточки согласования цены: ГП и запрошенная цена – из запроса
-            rq = await q("SELECT sku_code, price_requested FROM price_requests WHERE id = %s", (int(cq.data[5:]),))
+            rid = int(cq.data[5:])
+            rq = await q("SELECT sku_code, sku_name, price_requested, calc FROM price_requests WHERE id = %s", (rid,))
             if not rq:
                 await cq.message.reply_text("Запрос цены не найден.")
                 return
             sku = rq[0]["sku_code"]
+            req = {"sku": sku, "price": float(rq[0]["price_requested"] or 0), "id": rid}
+            context.user_data["ccreq"] = req
             rows = await q(PAIRS_SQL)
-            if not any(r["sku_code"] == sku for r in rows):
-                await cq.message.reply_text(f"{sku}: нет выхода во вкладке «Выходы» – калькулятор не считает (перепродажа или новая позиция).")
+            if any(r["sku_code"] == sku for r in rows):
+                await show_raws(cq.message, sku, rows)
                 return
-            context.user_data["ccreq"] = {"sku": sku, "price": float(rq[0]["price_requested"] or 0),
-                                          "id": int(cq.data[5:])}
-            await show_raws(cq.message, sku, rows)
+            # Пары во «Выходах» нет – берём сырьё и выход из расчёта самой карточки запроса
+            calc = rq[0]["calc"] or {}
+            if isinstance(calc, str):
+                import json
+                calc = json.loads(calc)
+            if not calc.get("yield_pct") or calc.get("route") == "перепродажа":
+                await cq.message.reply_text(f"{sku}: ни выхода во «Выходах», ни выхода в расчёте запроса – калькулятор не считает.")
+                return
+            rc = await q("SELECT code, COALESCE(NULLIF(unit_kg, 0), 1)::float u FROM production.ms_catalog WHERE name = %s "
+                         "UNION ALL SELECT '', 1 LIMIT 1", (calc.get("input_name") or "",))
+            unit = await q("SELECT COALESCE(NULLIF(unit_kg, 0), 1)::float u FROM production.ms_catalog WHERE code = %s", (sku,))
+            p = {"sku_code": sku, "sku_name": rq[0]["sku_name"] or sku, "raw_code": rc[0]["code"] if rc else "",
+                 "raw_name": calc.get("input_name") or "сырьё запроса", "yield_pct": float(calc["yield_pct"]),
+                 "src": "расчёт запроса цены", "unit_kg": unit[0]["u"] if unit else 1.0,
+                 "req_price": req["price"], "req_id": rid}
+            context.user_data["cc"] = p
+            await cq.message.reply_text(
+                f"{pair_text(p)}\n(выход из расчёта запроса – во «Выходах» пары нет)\n\n<b>{ASK}</b> Ответьте числом.",
+                parse_mode="HTML", reply_markup=ForceReply(selective=True))
             return
         if cq.data.startswith("cc:g:"):
             skus = context.user_data.get("ccg") or []
