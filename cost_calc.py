@@ -151,20 +151,27 @@ def pair_text(p: dict) -> str:
 
 
 def calc_text(p: dict, price: float, st: dict) -> str:
+    """Вид ответа задан собственником 12.12.2026: итог жирным сверху, под чертой – полные названия и расчёт."""
     y = p["yield_pct"] / 100
     raw = price / y
     total = raw + st["cost_pack"] + st["cost_labor"]
-    lines = [
-        pair_text(p),
-        "",
-        f"Сырьё {fmt(price, 0)} ₽ → {fmt(raw, 2)} ₽/кг ГП",
-        f"Упаковка {fmt(st['cost_pack'], 2)} ₽/кг",
-        f"Работа {fmt(st['cost_labor'], 2)} ₽/кг",
-        f"<b>Себестоимость {fmt(total, 2)} ₽/кг</b>",
-    ]
+    name = p["sku_name"] if "·" in p["sku_name"] else f"{p['sku_code']} {p['sku_name']}"
+    lines = [f"<b>Себестоимость {fmt(total, 2)} ₽/кг</b>"]
     if p["unit_kg"] != 1:
         lines.append(f"<b>{fmt(total * p['unit_kg'], 2)} ₽/шт</b> ({fmt(p['unit_kg'], 3)} кг)")
-    lines.append("\nДругая цена – ответьте на это сообщение числом.")
+    lines += [
+        "________",
+        html.escape(name),
+        "",
+        f"Сырьё ({head(p['raw_name'])}): {html.escape(p['raw_code'])} {html.escape(p['raw_name'])}",
+        f"Выход {fmt(p['yield_pct'], 2)} %",
+        "",
+        f"Сырьё {fmt(price, 2)} ÷ {fmt(y, 4)} = {fmt(raw, 2)} ₽/кг",
+        f"Упаковка и добавки {fmt(st['cost_pack'], 2)} ₽/кг",
+        f"Работа {fmt(st['cost_labor'], 2)} ₽/кг",
+        "",
+        "Другая цена – ответьте на это сообщение числом.",
+    ]
     return "\n".join(lines)
 
 
