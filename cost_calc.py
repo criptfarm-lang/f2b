@@ -33,6 +33,7 @@ log = logging.getLogger("cost_calc")
 DEFAULTS = {"cost_pack": 34.0, "cost_labor": 53.5}
 ASK = "Цена сырья, ₽/кг?"
 ASK_SKU = "Какая ГП? Код или слово из названия."
+PIN_TEXT = "Калькулятор себестоимости. Закрепите это сообщение."
 PIN_KB = InlineKeyboardMarkup([[InlineKeyboardButton("Себестоимость ГП", callback_data="cc:go")]])
 MAX_BTNS = 25
 
@@ -136,6 +137,30 @@ def calc_text(p: dict, price: float, st: dict) -> str:
     return "\n".join(lines)
 
 
+# Конструктор ГП кнопками – как этикетка на резке (вид / обработка / состояние / разделка)
+KINDS = [("лосось", "ЛОСОСЬ"), ("семга", "ЛОСОСЬ"), ("форель", "ФОРЕЛЬ"), ("масляная", "МАСЛЯНАЯ"),
+         ("кета", "КЕТА"), ("горбуша", "ГОРБУША"), ("кижуч", "КИЖУЧ"), ("нерка", "НЕРКА"), ("тунец", "ТУНЕЦ"),
+         ("марлин", "МАРЛИН"), ("палтус", "ПАЛТУС"), ("скумбрия", "СКУМБРИЯ"), ("зубатка", "ЗУБАТКА"),
+         ("кальмар", "КАЛЬМАР"), ("камбала", "КАМБАЛА"), ("суповой", "СУПОВОЙ НАБОР")]
+STEPS = (("vid", "Вид"), ("obr", "Обработка"), ("sost", "Состояние"), ("raz", "Разделка"))
+
+
+def attrs(name: str) -> dict:
+    t = _toks(name)
+    vid = next((v for k, v in KINDS if k in t), "ПРОЧЕЕ")
+    obr = ("ХК" if "хк" in t else "СС" if ("сс" in t or "соленая" in t) else "ГК" if "гк" in t
+           else "СУХ.ПОС" if "сух" in t else "ПРЕСНАЯ")
+    sost = "ОХЛ" if "охл" in t else "СМ" if any(w.startswith("замор") or w in ("см", "зам") for w in t) else "—"
+    raz = "ДРУГОЕ"
+    if "трим" in t and t.index("трим") + 1 < len(t):
+        raz = "ТРИМ " + t[t.index("трим") + 1].upper()
+    else:
+        raz = next((w.upper() for w in ("ломтики", "брюшки", "кусок", "балык", "стейк", "филе") if w in t), raz)
+    if "бч" in t:
+        raz += " Б/Ч"
+    return {"vid": vid, "obr": obr, "sost": sost, "raz": raz}
+
+
 def register(app, owner_id: int) -> None:
     async def cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if not _owner(update, owner_id):
@@ -155,7 +180,7 @@ def register(app, owner_id: int) -> None:
             return
         if arg.lower() == "кнопка":
             await update.effective_message.reply_text(
-                "Калькулятор себестоимости. Закрепите это сообщение.", reply_markup=PIN_KB)
+                PIN_TEXT, reply_markup=PIN_KB)
             return
         if not arg:
             st = await settings()
@@ -186,7 +211,7 @@ def register(app, owner_id: int) -> None:
         more = f" (показаны {MAX_BTNS} из {len(skus)}, уточните запрос)" if len(skus) > MAX_BTNS else ""
         await msg.reply_text("Выберите ГП" + more, reply_markup=InlineKeyboardMarkup(kb))
 
-    async def show_raws(msg, sku: str, rows=None):
+    async def show_raws(msg, sku: str, rows=None, edit: bool = False):
         rows = rows or await q(PAIRS_SQL)
         ps = [r for r in rows if r["sku_code"] == sku]
         if not ps:
@@ -197,8 +222,56 @@ def register(app, owner_id: int) -> None:
         kb = [[InlineKeyboardButton(
             f"{head(r['raw_name'])} · {r['raw_code']} {r['raw_name'][:32]} · {fmt(r['yield_pct'], 1)} %",
             callback_data=f"cc:r:{sku}:{r['raw_code']}")] for r in ps[:MAX_BTNS]]
-        await msg.reply_text(f"<b>{html.escape(sku)} {html.escape(ps[0]['sku_name'])}</b>\nИз какого сырья?",
-                             parse_mode="HTML", reply_markup=InlineKeyboardMarkup(kb))
+        kb.append([InlineKeyboardButton("« назад", callback_data="cc:b"), InlineKeyboardButton("заново", callback_data="cc:go")])
+        text = f"<b>{html.escape(sku)} {html.escape(ps[0]['sku_name'])}</b>\nИз какого сырья?"
+        if edit:
+            await msg.edit_text(text, parse_mode="HTML", reply_markup=InlineKeyboardMarkup(kb))
+        else:
+            await msg.reply_text(text, parse_mode="HTML", reply_markup=InlineKeyboardMarkup(kb))
+
+    async def build(msg, context, edit: bool):
+        """Шаг конструктора: кнопки следующего признака только из оставшихся ГП; один вариант – пропуск."""
+        rows = await q(PAIRS_SQL)
+        names = {r["sku_code"]: r["sku_name"] for r in rows}
+        at = {c: attrs(n) for c, n in names.items()}
+        chosen = context.user_data.setdefault("ccf", [])
+        while True:
+            left = [c for c in names if all(at[c][k] == v for (k, _), (v, _a) in zip(STEPS, chosen))]
+            if len(chosen) == len(STEPS) or len(left) <= 1:
+                break
+            key, title = STEPS[len(chosen)]
+            opts = sorted({at[c][key] for c in left})
+            if len(opts) == 1:
+                chosen.append((opts[0], True))
+                continue
+            path = " · ".join(v for v, _a in chosen)
+            kb, row = [], []
+            for i, o in enumerate(opts):
+                row.append(InlineKeyboardButton(o, callback_data=f"cc:f:{i}"))
+                if len(row) == 3:
+                    kb.append(row); row = []
+            if row:
+                kb.append(row)
+            nav = [InlineKeyboardButton("« назад", callback_data="cc:b")] if any(not a for _v, a in chosen) else []
+            kb.append(nav + [InlineKeyboardButton("заново", callback_data="cc:go")])
+            text = (f"<b>Себестоимость ГП</b>\n{html.escape(path)}\n\n" if path else "<b>Себестоимость ГП</b>\n\n") + f"{title}?"
+            context.user_data["ccopts"] = opts
+            if edit:
+                await msg.edit_text(text, parse_mode="HTML", reply_markup=InlineKeyboardMarkup(kb))
+            else:
+                await msg.reply_text(text, parse_mode="HTML", reply_markup=InlineKeyboardMarkup(kb))
+            return
+        context.user_data["ccopts"] = []
+        if len(left) == 1:
+            await show_raws(msg, left[0], rows, edit=edit)
+            return
+        if not left:
+            await msg.reply_text("Таких ГП с выходом нет.")
+            return
+        kb = [[InlineKeyboardButton(f"{c} {names[c]}"[:60], callback_data=f"cc:s:{c}")]
+              for c in sorted(left, key=lambda c: names[c])[:MAX_BTNS]]
+        kb.append([InlineKeyboardButton("« назад", callback_data="cc:b"), InlineKeyboardButton("заново", callback_data="cc:go")])
+        await (msg.edit_text if edit else msg.reply_text)("Выберите ГП", reply_markup=InlineKeyboardMarkup(kb))
 
     async def on_btn(update: Update, context: ContextTypes.DEFAULT_TYPE):
         cq = update.callback_query
@@ -207,11 +280,32 @@ def register(app, owner_id: int) -> None:
             return
         await cq.answer()
         if cq.data == "cc:go":
-            await cq.message.reply_text(ASK_SKU, reply_markup=ForceReply(selective=True))
+            context.user_data["ccf"] = []
+            # закреплённая кнопка не трогается – конструктор новым сообщением; «заново» внутри – на месте
+            await build(cq.message, context, edit=cq.message.text != PIN_TEXT)
+            return
+        if cq.data == "cc:b":
+            ch = context.user_data.get("ccf", [])
+            while ch and ch[-1][1]:
+                ch.pop()
+            if ch:
+                ch.pop()
+            while ch and ch[-1][1]:
+                ch.pop()
+            await build(cq.message, context, edit=True)
+            return
+        if cq.data.startswith("cc:f:"):
+            opts = context.user_data.get("ccopts") or []
+            i = int(cq.data[5:])
+            if i >= len(opts):
+                context.user_data["ccf"] = []
+            else:
+                context.user_data.setdefault("ccf", []).append((opts[i], False))
+            await build(cq.message, context, edit=True)
             return
         parts = cq.data.split(":", 3)
         if parts[1] == "s":
-            await show_raws(cq.message, parts[2])
+            await show_raws(cq.message, parts[2], edit=True)
             return
         sku, raw = parts[2], parts[3]
         rows = [r for r in await q(PAIRS_SQL) if r["sku_code"] == sku and r["raw_code"] == raw]
@@ -256,6 +350,6 @@ def register(app, owner_id: int) -> None:
     # Кириллица – через Regex: CommandHandler её не видит
     app.add_handler(CommandHandler("cost", cmd))
     app.add_handler(MessageHandler(filters.Regex(r"^/себес(\s|$|@)"), cmd))
-    app.add_handler(CallbackQueryHandler(on_btn, pattern=r"^cc:(go$|s:|r:)"))
+    app.add_handler(CallbackQueryHandler(on_btn, pattern=r"^cc:(go$|b$|f:\d+$|s:|r:)"))
     # раньше остальных текстовых обработчиков, но только ответ собственника числом на вопрос о цене
     app.add_handler(MessageHandler(filters.REPLY & filters.TEXT & ~filters.COMMAND, on_reply), group=-2)
