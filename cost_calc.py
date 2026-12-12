@@ -32,6 +32,7 @@ log = logging.getLogger("cost_calc")
 
 DEFAULTS = {"cost_pack": 34.0, "cost_labor": 53.5}
 ASK = "Цена сырья, ₽/кг?"
+MARKUPS = (12, 17, 23, 30)
 ASK_SKU = "Какая ГП? Код или слово из названия."
 PIN_TEXT = "Калькулятор себестоимости. Закрепите это сообщение."
 PIN_KB = InlineKeyboardMarkup([[InlineKeyboardButton("Себестоимость ГП", callback_data="cc:go")]])
@@ -156,9 +157,11 @@ def calc_text(p: dict, price: float, st: dict) -> str:
     raw = price / y
     total = raw + st["cost_pack"] + st["cost_labor"]
     name = p["sku_name"] if "·" in p["sku_name"] else f"{p['sku_code']} {p['sku_name']}"
-    lines = [f"<b>Себестоимость {fmt(total, 2)} ₽/кг</b>"]
+    lines = [f"<b>Себестоимость {fmt(total, 0)} ₽/кг</b>"]
     if p["unit_kg"] != 1:
-        lines.append(f"<b>{fmt(total * p['unit_kg'], 2)} ₽/шт</b> ({fmt(p['unit_kg'], 3)} кг)")
+        lines.append(f"<b>{fmt(total * p['unit_kg'], 0)} ₽/шт</b> ({fmt(p['unit_kg'], 3)} кг)")
+    # наценки от себестоимости до округления, итог – до рубля (собственник 12.12.2026)
+    lines += [f"+ {m} % = {fmt(total * (1 + m / 100), 0)} ₽/кг" for m in MARKUPS]
     lines += [
         "________",
         html.escape(name),
@@ -167,8 +170,7 @@ def calc_text(p: dict, price: float, st: dict) -> str:
         f"Выход {fmt(p['yield_pct'], 2)} %",
         "",
         f"Сырьё {fmt(price, 2)} ÷ {fmt(y, 4)} = {fmt(raw, 2)} ₽/кг",
-        f"Упаковка и добавки {fmt(st['cost_pack'], 2)} ₽/кг",
-        f"Работа {fmt(st['cost_labor'], 2)} ₽/кг",
+        f"Упаковка и работа – {fmt(st['cost_pack'] + st['cost_labor'], 0)} ₽/кг",
         "",
         "Другая цена – ответьте на это сообщение числом.",
     ]
