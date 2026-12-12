@@ -64,6 +64,19 @@ def head(name: str) -> str:
     return "другое"
 
 
+def _toks(text: str) -> list[str]:
+    """«с/с.» → «сс», «х/к» → «хк», «б/г» → «бг», ё → е; дальше слова по пробелам и знакам."""
+    t = (text or "").lower().replace("ё", "е")
+    t = re.sub(r"(?<=[а-яa-z])/(?=[а-яa-z])", "", t)
+    t = re.sub(r"холод\w*\.?\s+копчен\w*", " хк ", t)   # «холод. копчения» = х/к
+    return [w for w in re.split(r"[^0-9а-яa-z]+", t) if w]
+
+
+def _hits(query: list[str], hay: list[str]) -> int:
+    """Сколько слов запроса нашлось началом какого-то слова названия (пр → ПР, зам → ЗАМОРОЖ)."""
+    return sum(1 for w in query if any(h.startswith(w) for h in hay))
+
+
 def fmt(x: float, d: int = 1) -> str:
     s = f"{x:,.{d}f}".replace(",", " ").replace(".", ",")
     return s
@@ -155,15 +168,16 @@ def register(app, owner_id: int) -> None:
 
     async def search(msg, arg: str):
         rows = await q(PAIRS_SQL)
-        words = arg.lower().split()
-        skus: dict[str, str] = {}
-        for r in rows:
-            hay = f"{r['sku_code']} {r['sku_name']}".lower()
-            if all(w in hay for w in words):
-                skus[r["sku_code"]] = r["sku_name"]
-        if not skus:
+        words = _toks(arg)
+        names = {r["sku_code"]: r["sku_name"] for r in rows}
+        score = {c: _hits(words, _toks(f"{c} {n}")) for c, n in names.items()}
+        best = max(score.values(), default=0)
+        if not words or best == 0:
             await msg.reply_text("Не нашёл ГП с выходом в «Выходах». Попробуйте код или другое слово.")
             return
+        skus = {c: names[c] for c, v in score.items() if v == best}
+        if best < len(words):
+            await msg.reply_text("Точно не нашёл, вот самые похожие.")
         if len(skus) == 1:
             await show_raws(msg, next(iter(skus)), rows)
             return
