@@ -32,7 +32,12 @@ log = logging.getLogger("cost_calc")
 
 DEFAULTS = {"cost_pack": 34.0, "cost_labor": 53.5}
 ASK = "Цена сырья, ₽/кг?"
-MARKUPS = (13, 17, 23, 30)
+# рентабельность продаж, % от цены (собственник 13.12.2026: «надо рентабельность», не наценка; 13 % – порог убытка)
+MARGINS = (13, 17, 23, 30)
+
+
+def price_at(total: float, m: float) -> float:
+    return total / (1 - m / 100)
 ASK_SKU = "Какая ГП? Код или слово из названия."
 PIN_TEXT = "Калькулятор себестоимости. Закрепите это сообщение."
 PIN_KB = InlineKeyboardMarkup([[InlineKeyboardButton("Себестоимость ГП", callback_data="cc:go")]])
@@ -157,16 +162,16 @@ def total_cost(p: dict, price: float, st: dict) -> float:
 
 def approve_kb(p: dict, price: float, st: dict):
     """Из карточки запроса цены – сразу кнопки согласования (собственник 12.12.2026):
-    цена запроса, цены с наценками, своя цена (тот же ввод, что «✏️ Другая цена»)."""
+    цена запроса, цены с рентабельностью 13/17/23/30 %, своя цена (тот же ввод, что «✏️ Другая цена»)."""
     rid = p.get("req_id")
     if not rid:
         return None
     total = total_cost(p, price, st)
     kb = [[InlineKeyboardButton(f"✅ {fmt(p['req_price'], 0)} (запрос)", callback_data=f"preq_ok:{rid}")]]
     row = []
-    for m in MARKUPS:
-        v = round(total * (1 + m / 100))
-        row.append(InlineKeyboardButton(f"+{m} % · {fmt(v, 0)}", callback_data=f"preq_at:{rid}:{v}"))
+    for m in MARGINS:
+        v = round(price_at(total, m))
+        row.append(InlineKeyboardButton(f"{m} % · {fmt(v, 0)}", callback_data=f"preq_at:{rid}:{v}"))
         if len(row) == 2:
             kb.append(row); row = []
     if row:
@@ -184,10 +189,10 @@ def calc_text(p: dict, price: float, st: dict) -> str:
     lines = [f"<b>Себестоимость {fmt(total, 0)} ₽/кг</b>"]
     if p["unit_kg"] != 1:
         lines.append(f"<b>{fmt(total * p['unit_kg'], 0)} ₽/шт</b> ({fmt(p['unit_kg'], 3)} кг)")
-    # наценки от себестоимости до округления, итог – до рубля (собственник 12.12.2026)
-    lines += [f"+ {m} % = {fmt(total * (1 + m / 100), 0)} ₽/кг" for m in MARKUPS]
+    # цены по рентабельности продаж (13.12.2026; было – наценка от себестоимости), итог – до рубля
+    lines += [f"{m} % рентабельности = {fmt(price_at(total, m), 0)} ₽/кг" for m in MARGINS]
     if p.get("req_price"):
-        lines.append(f"Запрошено {fmt(p['req_price'], 0)} ₽/кг = {(p['req_price'] / total - 1) * 100:+.1f} % к себестоимости".replace(".", ","))
+        lines.append(f"Запрошено {fmt(p['req_price'], 0)} ₽/кг = {(1 - total / p['req_price']) * 100:.1f} % рентабельности".replace(".", ","))
     lines += [
         "________",
         html.escape(name),
