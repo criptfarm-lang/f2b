@@ -32,7 +32,7 @@ log = logging.getLogger("cost_calc")
 
 DEFAULTS = {"cost_pack": 34.0, "cost_labor": 53.5}
 ASK = "Цена сырья, ₽/кг?"
-MARKUPS = (12, 17, 23, 30)
+MARKUPS = (13, 17, 23, 30)
 ASK_SKU = "Какая ГП? Код или слово из названия."
 PIN_TEXT = "Калькулятор себестоимости. Закрепите это сообщение."
 PIN_KB = InlineKeyboardMarkup([[InlineKeyboardButton("Себестоимость ГП", callback_data="cc:go")]])
