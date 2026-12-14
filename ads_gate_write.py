@@ -366,6 +366,33 @@ async def undo(db, change_id: int, actor: str) -> dict:
     return res
 
 
+# ─── Заявка на пополнение ─────────────────────────────────────────────────────
+
+async def topup_request(db, bot, owner_id: int, body) -> dict:
+    """Счёт Директа открывается только под логином dr-fishwork, поэтому наружу его
+    не выдаём: агент просит сумму, заявка приходит собственнику в личку."""
+    if not isinstance(body, dict):
+        raise GateError(400, "нужны amount_rub и why")
+    amount, why = _rub(body, "amount_rub"), body.get("why")
+    if not isinstance(why, str) or len(why.strip()) < 5:
+        raise GateError(400, "why: коротко, зачем пополнение")
+    if db._fetchone("SELECT id FROM ads_gate_changes WHERE action='topup' AND status='done' "
+                    "AND at > now() - interval '1 day'"):
+        raise GateError(429, "заявка на пополнение уже была за последние сутки")
+    async with aiohttp.ClientSession() as s:
+        balance = (await dr.fetch_balance(s))["amount"]
+    spent = (await budget_state(await get_campaigns()))["spent"]
+    await bot.send_message(
+        owner_id, f"Руслан просит счёт на пополнение Директа: {amount:.0f} ₽.\n"
+                  f"На счёте {balance:.0f} ₽, за месяц потрачено {spent:.0f} из {MONTH_BUDGET_RUB} ₽.\n"
+                  f"Зачем: {why.strip()[:300]}\n"
+                  "Выставить: balance.yandex.ru, договор B-5892827309-1.")
+    db._execute("INSERT INTO ads_gate_changes (actor, action, params, why, status) "
+                "VALUES ('topup', 'topup', %s::jsonb, %s, 'done')",
+                (json.dumps({"amount_rub": amount}), why[:500]))
+    return {"sent": True, "amount_rub": amount, "balance_rub": balance}
+
+
 # ─── Что агент видит для оптимизации ──────────────────────────────────────────
 
 async def structure() -> dict:
@@ -446,12 +473,13 @@ HELP = {
         "campaign_set": "campaign_id, weekly_limit_rub?, target_cpa_rub?, max_click_rub?",
         "campaign_suspend / campaign_resume": "campaign_id"},
     "POST /ads-gate/undo/{id}": "откатить свою правку",
+    "POST /ads-gate/topup": "заявка на счёт для пополнения: amount_rub, why; не чаще раза в сутки",
     "budget": f"{MONTH_BUDGET_RUB} ₽ в месяц на весь Директ, выше посредник не пустит; "
               f"до {LIMIT_CHANGES_PER_DAY} правок в сутки",
 }
 
 
-def routes(db) -> list:
+def routes(db, bot, owner_id: int) -> list:
     """(метод, путь, имя, обработчик) – ключ, журнал и ошибки берёт на себя ads_gate."""
     async def r_structure(request):
         return await _cached("structure", structure)
@@ -477,7 +505,15 @@ def routes(db) -> list:
         _cache.pop("structure", None)
         return await undo(db, int(request.match_info["change"]), "agent")
 
-    return [("GET", "/ads-gate/structure", "structure", r_structure),
+    async def r_topup(request):
+        try:
+            body = await request.json()
+        except Exception:
+            raise GateError(400, "тело – JSON")
+        return await topup_request(db, bot, owner_id, body)
+
+    return [("POST", "/ads-gate/topup", "topup", r_topup),
+            ("GET", "/ads-gate/structure", "structure", r_structure),
             ("GET", "/ads-gate/queries", "queries", r_queries),
             ("GET", "/ads-gate/changes", "changes", r_changes),
             ("POST", "/ads-gate/do", "do", r_do),

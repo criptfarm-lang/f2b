@@ -334,7 +334,7 @@ def add_routes(web_app, db, bot, owner_id: int):
     add("/ads-gate/leads", route("leads", r_leads))
     add(r"/ads-gate/lead/{id:\d{1,12}}", route("lead", r_lead))
     add("/ads-gate/weekly", route("weekly", r_weekly))
-    for method, path, action, fn in gw.routes(db):
+    for method, path, action, fn in gw.routes(db, bot, owner_id):
         web_app.router.add_route(method, path, route(action, fn))
 
 
