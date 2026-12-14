@@ -2976,7 +2976,7 @@ async def cmd_pdz_snapshot_test(update: Update, context: ContextTypes.DEFAULT_TY
     await update.message.reply_text("⏳ Тяну снимок customerorder из МойСклад...")
     try:
         from moysklad import pdz_take_snapshot
-        rows = await pdz_take_snapshot()
+        rows = await pdz_take_snapshot(db)
     except Exception as e:
         await update.message.reply_text(f"❌ Ошибка снимка: {e}")
         return
@@ -8451,7 +8451,7 @@ def main():
             return web.json_response({"error": "forbidden"}, status=403)
         try:
             from moysklad import pdz_take_snapshot
-            rows = await pdz_take_snapshot()
+            rows = await pdz_take_snapshot(db)
             inserted = db.save_pdz_snapshot(rows)
             try:
                 from scheduler import MSK as _MSK

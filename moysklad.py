@@ -1762,7 +1762,7 @@ def _parse_ms_date(value):
     return None
 
 
-async def pdz_take_snapshot() -> list:
+async def pdz_take_snapshot(db=None) -> list:
     """Снимок состояния всех customerorder с заполненным `ppm_initial`.
 
     Тянет все заказы (пагинация по 100, expand=agent,attributes), для каждого
@@ -1771,6 +1771,9 @@ async def pdz_take_snapshot() -> list:
 
     Заказы без `ppm_initial` (старые до введения поля) пропускаются.
     Розничный покупатель исключается.
+
+    db нужен, чтобы клиента с несколькими карточками на один ИНН («Печи») посчитать
+    по всем карточкам вместе (group_finance.apply_to_snapshot).
 
     Возвращает список dict, готовый для `Database.save_pdz_snapshot()`.
     """
@@ -2064,6 +2067,13 @@ async def pdz_take_snapshot() -> list:
                 f"{len(fifo_map) - failed_fifo}/{len(fifo_map)} должников; "
                 f"с реальной просрочкой: {overdue_cnt}; запросы упали: {failed_fifo}"
             )
+
+            if db is not None:
+                try:
+                    from group_finance import apply_to_snapshot
+                    await apply_to_snapshot(db, rows)
+                except Exception as ex_g:
+                    logger.warning(f"pdz_take_snapshot: группы карточек не посчитались: {ex_g!r}")
 
             logger.info(f"pdz_take_snapshot: {len(rows)} строк готово к записи (с ppm_initial, не розница)")
             return rows

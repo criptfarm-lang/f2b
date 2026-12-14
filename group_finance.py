@@ -79,13 +79,15 @@ def group_finance(cards: list, today) -> dict:
     demands = sorted((d for c in cards for d in c["demands"]), key=lambda d: d["moment"])
     credits = [x for c in cards for x in c["credits"]]
 
-    days, debt, _, _ = _overdue_fifo_calc(
+    fifo = _overdue_fifo_calc(
         [[_to_date(d["moment"]), d["sum"], d["id"]] for d in demands], balance, delay, today)
+    days, debt = fifo[:2]
     red = debt > 0 and days > PDZ_GRACE_DAYS
     since = f"{today - timedelta(days=CASHFLOW_WINDOW_DAYS):%Y-%m-%d} 00:00:00"
     return {
         "balance": balance,
         "cards": [c["balance"] for c in cards],
+        "fifo": fifo,      # (дни, сумма, ссылка, отгрузок) – формат снимка ПДЗ
         "overdue": {"color": "red" if red else "green", "days": days, "debt": debt},
         "late_history": late_history_fifo(
             [(_to_date(d["moment"]), d["sum"]) for d in demands],
@@ -111,6 +113,38 @@ async def compute_group_finance(agent_ids: list):
     except Exception as e:
         logger.warning(f"compute_group_finance({agent_ids[0][:8]}): {e!r}")
         return None
+
+
+def debtor_groups(db) -> list:
+    """Списки agent_id клиентов листа контроля, у которых карточек больше одной."""
+    groups = {}
+    for r in db.get_control_list():
+        if r.get("inn"):
+            groups.setdefault((r.get("group_key"), r["inn"]), []).append(r["agent_id"])
+    return [ids for ids in groups.values() if len(ids) > 1]
+
+
+async def apply_to_snapshot(db, rows: list) -> None:
+    """Снимок ПДЗ: общая картина клиента – на карточке с наибольшим долгом, на
+    остальных ноль, чтобы списки просрочек не показали её дважды. Правит rows на
+    месте. Группа не посчиталась – её строки остаются как были."""
+    for ids in debtor_groups(db):
+        own = [r for r in rows if r.get("agent_id") in ids]
+        debts = [r for r in own if (r.get("agent_balance") or 0) < 0]
+        if not debts:
+            continue
+        main = min(debts, key=lambda r: r["agent_balance"])["agent_id"]
+        group = await compute_group_finance([main] + [i for i in ids if i != main])
+        if not group:
+            continue
+        for r in own:
+            balance, fifo = ((group["balance"], group["fifo"]) if r["agent_id"] == main
+                             else (0.0, (0, 0.0, None, 0)))
+            r["agent_balance"] = balance
+            (r["overdue_fifo_days"], r["overdue_fifo_amount"],
+             r["overdue_fifo_url"], r["overdue_fifo_count"]) = fifo
+        logger.info(f"apply_to_snapshot: {main[:8]} – карточек {len(ids)}, вместе "
+                    f"{group['balance']:.2f}, просрочка {group['fifo'][:2]}")
 
 
 def format_group_line(group: dict) -> str:

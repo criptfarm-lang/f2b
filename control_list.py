@@ -115,6 +115,19 @@ async def collect_snapshot(db) -> list:
         snap["group_name"] = row.get("group_name") or row["agent_name"]
         out.append(snap)
         await asyncio.sleep(0.3)
+
+    # Клиент с несколькими карточками: просрочка – по всем вместе, пишем её на
+    # карточку с наибольшим долгом, остальным ноль. Сальдо карточек не трогаем.
+    from group_finance import compute_group_finance, debtor_groups
+    by_id = {s["agent_id"]: s for s in out}
+    for ids in debtor_groups(db):
+        ids = sorted(ids, key=lambda i: by_id[i]["balance"])
+        group = await compute_group_finance(ids) if by_id[ids[0]]["balance"] < 0 else None
+        if group:
+            for i in ids:
+                by_id[i]["overdue"], by_id[i]["max_days"] = 0.0, 0
+            by_id[ids[0]]["overdue"] = float(group["overdue"]["debt"])
+            by_id[ids[0]]["max_days"] = int(group["overdue"]["days"])
     return out
 
 

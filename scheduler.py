@@ -628,7 +628,7 @@ async def pdz_take_snapshot_job(app: Application, db):
     )
     try:
         from moysklad import pdz_take_snapshot
-        rows = await pdz_take_snapshot()
+        rows = await pdz_take_snapshot(db)
         inserted = db.save_pdz_snapshot(rows)
         logger.info(f"pdz_take_snapshot_job: вставлено {inserted} строк")
     except Exception as e:
@@ -707,7 +707,7 @@ async def pdz_process_events_job(app: Application, db):
             audit_ppm_initial_changes,
         )
 
-        today_rows = await pdz_take_snapshot()
+        today_rows = await pdz_take_snapshot(db)
         today_date = _dt.now(_ZI("Europe/Moscow")).date()
         yesterday_rows = db.get_last_snapshot_before(today_date)
 
