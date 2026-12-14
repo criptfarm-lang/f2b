@@ -38,6 +38,15 @@ LIMIT_LEADS_PER_DAY = 40       # разных карточек в сутки, д
 CACHE_SEC = 600
 # Поля сделки, которые можно отдавать: метки рекламы, без данных клиента.
 LEAD_FIELDS = ("utm_source", "utm_medium", "utm_campaign", "utm_content", "utm_term")
+# Поля-списки amoCRM: значения только из готовых вариантов, свободного текста нет.
+LEAD_ENUMS = {"objections": 2246177, "segment": 2226263}
+
+
+def _enum(lead: dict, field_id: int) -> list[str]:
+    for c in lead.get("custom_fields_values") or []:
+        if c.get("field_id") == field_id:
+            return [v["value"] for v in c.get("values") or [] if v.get("enum_id")]
+    return []
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS ads_gate_keys (
@@ -189,7 +198,6 @@ async def _statuses(s) -> dict:
 def public_lead(lead: dict, statuses: dict) -> dict:
     """Единственное место, где сделка превращается в ответ. Только перечисленное."""
     tags = lead.get("_embedded", {}).get("tags") or []
-    reasons = lead.get("_embedded", {}).get("loss_reason") or []
     return {
         "id": lead["id"],
         "created": datetime.fromtimestamp(lead["created_at"], dr.MSK).isoformat(timespec="minutes"),
@@ -197,7 +205,7 @@ def public_lead(lead: dict, statuses: dict) -> dict:
         "form": [dr.TAG_IDS[t["id"]] for t in tags if t.get("id") in dr.TAG_IDS],
         "from_direct": bool(dr._cf(lead, "yclid")),
         "marks": {f: v for f in LEAD_FIELDS if (v := dr._cf(lead, f))},
-        "loss_reason": reasons[0].get("name") if reasons else None,
+        **{k: _enum(lead, fid) for k, fid in LEAD_ENUMS.items()},
     }
 
 
@@ -230,7 +238,7 @@ async def leads(days: int) -> dict:
 
 async def lead(lead_id: int) -> dict:
     async with aiohttp.ClientSession() as s:
-        raw = await dr.amo_get(s, f"/leads/{lead_id}", {"with": "loss_reason"})
+        raw = await dr.amo_get(s, f"/leads/{lead_id}", {})
         # Чужая, старая и несуществующая сделка отвечают одинаково.
         if not raw or not _allowed(raw):
             raise GateError(404, "нет такого свежего лида с сайта")
@@ -256,7 +264,7 @@ HELP = {
     "GET /ads-gate/campaigns?from=ГГГГ-ММ-ДД&to=ГГГГ-ММ-ДД": "статистика кампаний, по умолчанию 7 дней",
     "GET /ads-gate/budget": "лимит месяца, потрачено, остаток, баланс",
     "GET /ads-gate/leads?days=7": f"номера и этапы лидов с сайта, до {MAX_LEAD_AGE_DAYS} дней",
-    "GET /ads-gate/lead/{id}": "один лид: этап, метки рекламы, причина отказа; без контактов",
+    "GET /ads-gate/lead/{id}": "один лид: этап, метки рекламы, тип возражения, ОПТ/ХОРЕКА; без контактов",
     "GET /ads-gate/weekly": "неделя к прошлой неделе, бюджет и лиды",
     "limits": f"{LIMIT_PER_HOUR} запросов в час, {LIMIT_LEADS_PER_DAY} карточек лидов в сутки; "
               "перебор карточек закрывает ключ",
