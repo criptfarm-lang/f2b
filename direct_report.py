@@ -35,9 +35,15 @@ logger = logging.getLogger(__name__)
 MSK = ZoneInfo("Europe/Moscow")
 
 # ─── Константы Я.Директ ───────────────────────────────────────────────────────
-# Performance-кампании. Синхронизировать с SKILL.md скилла f2b-direct-analyze.
-CAMPAIGN_IDS = ["710295507", "710295591"]
-CAMPAIGN_NAMES = {"710295507": "ОПТ", "710295591": "ХоРеКа"}
+# Отчёт берёт ВСЕ кампании аккаунта с расходом, без фильтра по номерам: новая
+# кампания попадает в сводку сама. Здесь только короткие имена; нет в списке –
+# показываем имя из Директа.
+CAMPAIGN_NAMES = {
+    "710295507": "ОПТ",
+    "717191512": "ХоРеКа (новая)",
+    "710295591": "ХоРеКа (старая)",
+    "708839572": "Мастер кампаний",
+}
 API_REPORTS = "https://api.direct.yandex.com/json/v5/reports"
 # Баланс отдаёт только Live v4 (метод AccountManagement) — в JSON API v5
 # такого сервиса нет. Проверено на живом аккаунте dr-fishwork 2026-08-10:
@@ -99,10 +105,6 @@ async def fetch_report_tsv(session: aiohttp.ClientSession, date_from: str,
             "SelectionCriteria": {
                 "DateFrom": date_from,
                 "DateTo": date_to,
-                "Filter": [
-                    {"Field": "CampaignId", "Operator": "IN",
-                     "Values": CAMPAIGN_IDS},
-                ],
             },
             "FieldNames": field_names,
             "ReportName": f"{report_name}_{int(time.time())}",
@@ -152,7 +154,7 @@ async def fetch_report_tsv(session: aiohttp.ClientSession, date_from: str,
 def aggregate(tsv: str) -> dict[str, dict]:
     """TSV → {campaign_id: {imp, clk, cost, conv}}."""
     out: dict[str, dict] = defaultdict(
-        lambda: {"imp": 0, "clk": 0, "cost": 0.0, "conv": 0})
+        lambda: {"name": "", "imp": 0, "clk": 0, "cost": 0.0, "conv": 0})
     lines = tsv.splitlines()
     if not lines:
         return {}
@@ -160,7 +162,8 @@ def aggregate(tsv: str) -> dict[str, dict]:
               for h in lines[0].split("\t")]  # Conversions_<goal>_AUTO -> Conversions
     try:
         idx = {name: header.index(name) for name in
-               ("CampaignId", "Impressions", "Clicks", "Cost", "Conversions")}
+               ("CampaignId", "CampaignName", "Impressions", "Clicks",
+                "Cost", "Conversions")}
     except ValueError:
         return {}
     for line in lines[1:]:
@@ -171,6 +174,7 @@ def aggregate(tsv: str) -> dict[str, dict]:
             continue
         cid = parts[idx["CampaignId"]]
         try:
+            out[cid]["name"] = parts[idx["CampaignName"]]
             out[cid]["imp"] += int(parts[idx["Impressions"]])
             out[cid]["clk"] += int(parts[idx["Clicks"]])
             out[cid]["cost"] += float(parts[idx["Cost"]])
@@ -206,7 +210,7 @@ async def weekly_compare(session: aiohttp.ClientSession, today: date) -> dict:
     prev_to = cur_from - timedelta(days=1)
     prev_from = cur_from - timedelta(days=7)
 
-    fields = ["Date", "CampaignId", "Impressions", "Clicks", "Cost",
+    fields = ["Date", "CampaignId", "CampaignName", "Impressions", "Clicks", "Cost",
               "Conversions"]
     cur_tsv = await fetch_report_tsv(session, cur_from.isoformat(),
                                      cur_to.isoformat(), fields, "wc_cur")
@@ -214,17 +218,22 @@ async def weekly_compare(session: aiohttp.ClientSession, today: date) -> dict:
                                       prev_to.isoformat(), fields, "wc_prev")
 
     cur, prev = aggregate(cur_tsv), aggregate(prev_tsv)
-    empty = {"imp": 0, "clk": 0, "cost": 0.0, "conv": 0}
+    empty = {"name": "", "imp": 0, "clk": 0, "cost": 0.0, "conv": 0}
+    ids = sorted({cid for src in (cur, prev) for cid, m in src.items()
+                  if m["cost"] > 0},
+                 key=lambda cid: -(cur.get(cid, empty)["cost"]))
     return {
         "period_current": [cur_from.isoformat(), cur_to.isoformat()],
         "period_previous": [prev_from.isoformat(), prev_to.isoformat()],
         "campaigns": {
             cid: {
-                "name": CAMPAIGN_NAMES[cid],
+                "name": (CAMPAIGN_NAMES.get(cid)
+                         or cur.get(cid, {}).get("name")
+                         or prev.get(cid, {}).get("name") or cid),
                 "current": derive(cur.get(cid, dict(empty))),
                 "previous": derive(prev.get(cid, dict(empty))),
             }
-            for cid in CAMPAIGN_IDS
+            for cid in ids
         },
     }
 
@@ -466,7 +475,7 @@ def block_recommendations(weekly: dict, leads: dict,
         if c["conv"] == 0 and c["clk"] >= 100:
             recs.append(f"{name}: 0 заявок при {c['clk']} кликах – "
                         f"проверить цель в Метрике")
-        if cid == "710295591" and c["conv"] >= 10:
+        if cid == "717191512" and c["conv"] >= 10:
             recs.append(f"{name}: {c['conv']} заявок – пора на среднюю цену "
                         f"конверсии")
     if balance_info["days_left"] < 7:
@@ -564,7 +573,7 @@ async def build_report() -> str:
         bal = await fetch_balance(session)
         weekly = await weekly_compare(session, today)
         # Средний расход за неделю считаем по тем же отчётам, что и блок
-        # эффективности: сумма current-периода по обеим кампаниям / 7.
+        # эффективности: сумма current-периода по всем кампаниям / 7.
         avg_daily = sum(b["current"]["cost"]
                         for b in weekly["campaigns"].values()) / 7
         leads = await fetch_site_leads(session, weekly["period_current"])
