@@ -1326,7 +1326,12 @@ async def check_order_not_agreed(order_href: str, bot, db):
             try:
                 import asyncio
                 from moysklad import compute_overdue_color
-                ov = await asyncio.wait_for(compute_overdue_color(agent_id), timeout=20.0)
+                from group_finance import compute_group_finance, group_agent_ids
+                grp_ids = group_agent_ids(db, agent_id)
+                grp = (await asyncio.wait_for(compute_group_finance(grp_ids), timeout=60.0)
+                       if grp_ids else None)
+                ov = grp["overdue"] if grp else await asyncio.wait_for(
+                    compute_overdue_color(agent_id), timeout=20.0)
                 debt, days = ov.get("debt", 0) or 0, ov.get("days", 0) or 0
                 if debt > 0:
                     overdue_line = f"Просрочка клиента: {_fmt_money(debt)} ₽, {days} дн.\n"
@@ -1721,6 +1726,7 @@ def _build_approval_text(
     attracted_line: str = None,
     edo: tuple = None,
     late_history: dict = None,
+    group: dict = None,
 ) -> str:
     """
     Шаблон алерта. Порядок строк (по убыванию важности):
@@ -1787,9 +1793,14 @@ def _build_approval_text(
         overdue_s = "🟢 Просрочка - нет"
     payment_s = (f"Оплата - {payment_planned_date}" if payment_planned_date
                  else "🔴 Оплата - не задана")
+    group_s = ""
+    if group:
+        from group_finance import format_group_line
+        group_s = format_group_line(group) + "\n"
     header = (
         f"*{_md_bold(client_name)}*\n"
         f"*Долг - {_fmt_money(credit.get('current_debt', 0) or 0)} р*\n"
+        + group_s +
         f"Заказ - {_fmt_money(order_sum)} р\n"
         f"{limit_s}\n"
         f"{overdue_s}\n"
@@ -2167,6 +2178,23 @@ async def _check_approval_needed_once(order_href: str, bot, db):
             logger.warning(f"check_approval_needed: история просрочек → {late_history!r}")
             late_history = None
 
+        # 3a. У клиента несколько карточек МС с одним ИНН («Печи»): долг, просрочка,
+        # история и ДДС – по всем карточкам вместе (план 2026-12-14). Не посчиталось –
+        # остаются цифры одной карточки с пометкой об этом в шапке.
+        group = None
+        try:
+            from group_finance import compute_group_finance, group_agent_ids
+            grp_ids = group_agent_ids(db, agent_id)
+            if grp_ids:
+                group = {"failed": True}
+                group = await asyncio.wait_for(
+                    compute_group_finance(grp_ids), timeout=60.0) or group
+        except Exception as e:
+            logger.warning(f"check_approval_needed: группа карточек {agent_id} → {e!r}")
+        if group and not group.get("failed"):
+            cashflow, overdue = group["cashflow"], group["overdue"]
+            late_history = group["late_history"]
+
         # Нормализуем результаты (Exception/None → yellow с пометкой)
         def _norm(v, default):
             if isinstance(v, Exception) or v is None:
@@ -2265,6 +2293,7 @@ async def _check_approval_needed_once(order_href: str, bot, db):
                 attracted_line=attracted_line,
                 edo=edo,
                 late_history=late_history,
+                group=group,
             )
 
         alert_text = _render(

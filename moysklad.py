@@ -2407,6 +2407,13 @@ async def _overdue_by_demand_fifo(agent_id: str, today, delay: Optional[int] = N
         logger.warning(f"_overdue_by_demand_fifo({agent_id[:8]}): {e}")
         return None
 
+    return _overdue_fifo_calc(demands, balance, delay, today)
+
+
+def _overdue_fifo_calc(demands: list, balance: float, delay: int, today) -> tuple:
+    """Чистая часть _overdue_by_demand_fifo: demands – [[date, сумма ₽, id]] от старых
+    к новым, balance – сальдо МС (минус – клиент должен)."""
+    from datetime import timedelta
     if balance >= 0:
         return (0, 0.0, None, 0)
     total_demand = sum(row[1] for row in demands)
@@ -5725,6 +5732,16 @@ async def compute_cashflow_color(agent_id: str, today=None, window_days: int = 3
                     break
     except Exception as e:
         logger.warning(f"compute_cashflow_color: demands {e}")
+
+    return _cashflow_verdict(balance, payments, demands_sum_30d, today, window_days)
+
+
+def _cashflow_verdict(balance: float, payments: list, demands_sum_30d: float,
+                      today, window_days: int = 30) -> dict:
+    """Чистая часть compute_cashflow_color: payments – [{moment, sum}] за окно."""
+    from datetime import datetime
+    debt_today = -balance if balance < 0 else 0.0
+    payments_sum = sum(p["sum"] for p in payments)
 
     # 3. Opening balance (T-window): debt_today − net_movement
     net_movement = demands_sum_30d - payments_sum
