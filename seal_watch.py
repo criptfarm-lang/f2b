@@ -31,6 +31,8 @@ MODEL = "claude-sonnet-4-6"
 ALERTS_KEY = "seal_watch_alerts"
 # Граница смен: фото до 14:00 МСК – «утро», с 14:00 – «вечер».
 EVENING_FROM = time(14, 0)
+# Сколько дней назад искать вечер с пломбами (выходные, праздники).
+MAX_BACK_DAYS = 12
 # Сверка утра: в 11:00 МСК (утренние фото к этому времени уже есть).
 CHECK_AT_MSK = time(11, 0)
 
@@ -58,11 +60,13 @@ CREATE TABLE IF NOT EXISTS seal_checks (
 );
 """
 
-PROMPT = """На фото со склада рыбной компании. Определи, есть ли на нём пломба (номерная
-пломба на двери машины, фургона, камеры или на таре) и выпиши номер каждой видимой пломбы.
+PROMPT = """На фото со склада рыбной компании. Нужны только номерные пластиковые пломбы (обычно
+красные, номер из 7 цифр). Выпиши номер каждой такой пломбы. Пломба часто висит вверх ногами –
+прочитай номер в правильном положении. Защитный скотч с логотипом и телефоном, наклейки,
+QR-коды и номера под штрихкодом – НЕ пломбы, их не выписывай.
 Номер переписывай точно, символ в символ, без пробелов. Если пломба есть, но номер не
 читается целиком – отметь unreadable. Подпись к фото (может помочь): «{caption}».
-Ответ – только JSON: {{"is_seal": true/false, "numbers": ["..."], "unreadable": true/false}}"""
+Ответ – только JSON, без пояснений: {{"is_seal": true/false, "numbers": ["..."], "unreadable": true/false}}"""
 
 
 def ensure_schema(db):
@@ -71,6 +75,21 @@ def ensure_schema(db):
 
 def _norm(n: str) -> str:
     return "".join(ch for ch in str(n).upper() if ch.isalnum())
+
+
+def parse_answer(text: str) -> dict:
+    """Модель иногда пишет пояснение до JSON – берём последний объект с is_seal."""
+    dec, found = json.JSONDecoder(), None
+    for i, ch in enumerate(text):
+        if ch != "{":
+            continue
+        try:
+            obj, _ = dec.raw_decode(text[i:])
+        except json.JSONDecodeError:
+            continue
+        if isinstance(obj, dict) and "is_seal" in obj:
+            found = obj
+    return found or {"is_seal": None, "numbers": [], "unreadable": True}
 
 
 async def recognize(image: bytes, caption: str = "") -> dict:
@@ -86,12 +105,7 @@ async def recognize(image: bytes, caption: str = "") -> dict:
         ]}],
     )
     text = resp.content[0].text.strip()
-    if text.startswith("```"):
-        text = text.split("\n", 1)[-1].rsplit("```", 1)[0].removeprefix("json").strip()
-    try:
-        data = json.loads(text)
-    except json.JSONDecodeError:
-        data = {"is_seal": None, "numbers": [], "unreadable": True}
+    data = parse_answer(text)
     data["raw"] = text[:1000]
     return data
 
@@ -136,7 +150,7 @@ def _window(day: date, evening: bool):
 def _photos(db, a, b) -> list[dict]:
     return db._fetchall(
         "SELECT * FROM seal_photos WHERE chat_id=%s AND sent_at >= %s AND sent_at < %s"
-        " AND is_seal IS NOT false ORDER BY sent_at",
+        " AND is_seal ORDER BY sent_at",
         (SKLAD_CHAT_ID, a, b),
     )
 
@@ -151,11 +165,18 @@ def _nums(rows) -> dict[str, dict]:
 
 
 def compare(db, day: date) -> dict:
-    """Утро day против вечера day-1."""
-    ev = _photos(db, *_window(day - timedelta(days=1), evening=True))
+    """Утро day против последнего вечера с пломбами: в понедельник это пятница."""
+    ev, ev_day = [], day - timedelta(days=1)
+    for back in range(1, MAX_BACK_DAYS + 1):
+        ev = _photos(db, *_window(day - timedelta(days=back), evening=True))
+        if ev:
+            ev_day = day - timedelta(days=back)
+            break
     mo = _photos(db, *_window(day, evening=False))
     ev_n, mo_n = _nums(ev), _nums(mo)
     problems = []
+    if not mo and day.weekday() >= 5:
+        ev = []   # в выходной утром никого нет – сверим в первый рабочий день
     if ev or mo:
         for n in sorted(set(mo_n) - set(ev_n)):
             problems.append({"kind": "new", "number": n, "msg": mo_n[n]["message_id"]})
@@ -165,13 +186,13 @@ def compare(db, day: date) -> dict:
             if r["unreadable"] or (r["is_seal"] and not r["numbers"]):
                 problems.append({"kind": "unreadable", "number": None, "msg": r["message_id"],
                                  "when": "вечер" if r in ev else "утро"})
-    return {"day": day.isoformat(), "evening": sorted(ev_n), "morning": sorted(mo_n),
+    return {"day": day.isoformat(), "evening_day": ev_day.isoformat(), "evening": sorted(ev_n), "morning": sorted(mo_n),
             "n_ev_photos": len(ev), "n_mo_photos": len(mo), "problems": problems}
 
 
 def render(res: dict) -> str:
     d = date.fromisoformat(res["day"])
-    lines = [f"Пломбы: вечер {(d - timedelta(days=1)):%d.%m} – утро {d:%d.%m}, есть расхождения."]
+    lines = [f"Пломбы: вечер {date.fromisoformat(res['evening_day']):%d.%m} – утро {d:%d.%m}, есть расхождения."]
     if not res["n_mo_photos"]:
         lines.append("Утром фото пломб нет.")
     if not res["n_ev_photos"]:

@@ -6738,6 +6738,8 @@ def main():
     # Кириллические алиасы обязательны: у логиста в ходу именно они.
     ALLOWED_COMMANDS = {
         "/start",
+        # собственник: ключ агента Руслана (фильтр по id – в ads_gate)
+        "/ads_gate",
         # водитель
         "/reis", "/рейс", "/shipmentlist", "/лист",
         # логист: маршруты на подтверждение, реестр, листы склада, ход, статусы
@@ -7301,6 +7303,12 @@ def main():
         seal_watch.register(app, db)
     except Exception as e:
         logger.exception(f"seal_watch.register упал: {e}")
+    # Посредник для ИИ-агента Руслана: реклама и обезличенные лиды (доработка №55).
+    try:
+        import ads_gate
+        ads_gate.register(app, db, OWNER_CHAT_ID)
+    except Exception as e:
+        logger.exception(f"ads_gate.register упал: {e}")
     # Сторис-студия: фото/видео собственника в личке → очередь сторис (ДО catch-all
     # handle_message). Включается ключом bot_settings.stories_studio_enabled = '1'.
     # План: 2026-09-22-сторис-студия-в-боте (репо «второй мозг»).
@@ -8610,6 +8618,11 @@ def main():
             dev_backlog.add_routes(web_app, db, app.bot, market_intel_token)
         except Exception as e:
             logger.exception(f"dev_backlog.add_routes упал: {e}")
+        try:
+            import ads_gate
+            ads_gate.add_routes(web_app, db, app.bot, OWNER_CHAT_ID)
+        except Exception as e:
+            logger.exception(f"ads_gate.add_routes упал: {e}")
 
         # ─── Internal notify_manager (procurement webapp → бот) ───────────────
         # План: F2B второй мозг/plans/2026-05-28-дашборд-закупщика-с-матчером.md, Фаза 4.
