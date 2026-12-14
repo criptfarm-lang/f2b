@@ -302,10 +302,11 @@ def add_routes(web_app, db, bot, owner_id: int):
 
     import ads_gate_chats as gc
     import ads_gate_offers as go
+    import ads_gate_prices as gp
     import ads_gate_write as gw
 
     async def r_help(request):
-        return {**HELP, **gw.HELP, **gc.HELP, **go.HELP}
+        return {**HELP, **gw.HELP, **gc.HELP, **gp.HELP, **go.HELP}
 
     async def r_campaigns(request):
         a, b = _period(request.query)
@@ -336,7 +337,7 @@ def add_routes(web_app, db, bot, owner_id: int):
     add("/ads-gate/leads", route("leads", r_leads))
     add(r"/ads-gate/lead/{id:\d{1,12}}", route("lead", r_lead))
     add("/ads-gate/weekly", route("weekly", r_weekly))
-    for method, path, action, fn in gw.routes(db, bot, owner_id) + gc.routes(db) + go.routes(db, bot, owner_id):
+    for method, path, action, fn in gw.routes(db, bot, owner_id) + gc.routes(db) + gp.routes(db) + go.routes(db, bot, owner_id):
         web_app.router.add_route(method, path, route(action, fn))
 
 

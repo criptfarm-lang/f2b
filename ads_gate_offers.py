@@ -9,6 +9,7 @@
 дневные лимиты, паузы и окно каналов (sales_dialog, антиспам-правила 30.09.2026).
 Ответ клиенту, который написал за последние сутки, лимитом не ограничен.
 Если до отправки в чате кто-то написал – не шлём: текст мог устареть.
+Цена в тексте – только согласованная обычным «ЗАПРОСОМ ЦЕНЫ» (ads_gate_prices) и пока она действует.
 """
 
 import logging
@@ -21,6 +22,7 @@ from telegram import InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.ext import CallbackQueryHandler
 
 import ads_gate_chats as gc
+import ads_gate_prices as gp
 import sales_dialog as sd
 from ads_gate import GateError
 
@@ -46,13 +48,16 @@ CREATE TABLE IF NOT EXISTS ads_gate_offers (
     status      TEXT NOT NULL DEFAULT 'pending',
     decided_at  TIMESTAMPTZ,
     sent_at     TIMESTAMPTZ,
-    note        TEXT
+    note        TEXT,
+    price_until DATE
 )
 """
 
 
 def ensure_schema(db):
     db._execute(SCHEMA)
+    db._execute("ALTER TABLE ads_gate_offers ADD COLUMN IF NOT EXISTS price_until DATE")
+    gp.ensure_schema(db)
 
 
 def _set(db, offer_id: int, frm: str, to: str, note: str = "", sent: bool = False) -> bool:
@@ -110,6 +115,7 @@ async def create(db, bot, owner_id: int, body) -> dict:
     if any(sd.refusal_kind(r["text"]) == "hard" for r in rows if not r["is_outbound"]):
         raise GateError(409, "клиент просил не писать")
     text = prepare_text(body.get("text"), [c["name"], inbound["contact_name"]])
+    price_until = gp.check_text(db, cid, text)
     n = db._fetchone("SELECT count(*) FILTER (WHERE status='pending') AS pending, "
                      "count(*) FILTER (WHERE created_at > now() - interval '1 day') AS day, "
                      "count(*) FILTER (WHERE contact_id=%s AND (status IN ('pending','approved','sending') "
@@ -119,10 +125,10 @@ async def create(db, bot, owner_id: int, body) -> dict:
     if n["pending"] >= MAX_PENDING or n["day"] >= MAX_PER_DAY:
         raise GateError(429, f"не больше {MAX_PENDING} ждущих решения и {MAX_PER_DAY} в сутки")
     chat = [r for r in rows if r["chat_id"] == inbound["chat_id"] and r["chat_type"] == inbound["chat_type"]]
-    oid = db._fetchone("INSERT INTO ads_gate_offers (contact_id, chat_type, chat_id, last_msg_id, text, why) "
-                       "VALUES (%s,%s,%s,%s,%s,%s) RETURNING id",
+    oid = db._fetchone("INSERT INTO ads_gate_offers (contact_id, chat_type, chat_id, last_msg_id, text, why, price_until) "
+                       "VALUES (%s,%s,%s,%s,%s,%s,%s) RETURNING id",
                        (cid, chat[0]["chat_type"], chat[0]["chat_id"], chat[0]["id"], text,
-                        why.strip()[:500]))["id"]
+                        why.strip()[:500], price_until))["id"]
     tail = "\n".join(f"{'Мы' if r['is_outbound'] else 'Клиент'}, {r['sent_at'] + timedelta(hours=3):%d.%m}: "
                      f"{(r['text'] or '[файл]')[:200]}" for r in reversed(chat[:4]))
     try:
@@ -163,6 +169,10 @@ async def tick(db, bot, owner_id: int):
     """Раз в минуту: одно одобренное сообщение, если правила каналов пускают."""
     now = datetime.now(sd.MSK)
     for o in db._fetchall("SELECT * FROM ads_gate_offers WHERE status='approved' ORDER BY id"):
+        if o["price_until"] and o["price_until"] < now.date():
+            if _set(db, o["id"], "approved", "stale", "срок согласованной цены вышел"):
+                await bot.send_message(owner_id, f"Предложение №{o['id']} не отправил: срок согласованной цены вышел.")
+            continue
         chat = _tail(db, [o["chat_id"]])
         if not chat or chat[0]["id"] != o["last_msg_id"] or \
                 datetime.now(timezone.utc) - o["decided_at"] > APPROVED_TTL:
@@ -213,7 +223,7 @@ async def _send(s, o: dict) -> tuple[str, str]:
 
 HELP = {
     "POST /ads-gate/offer": "предложить сообщение клиенту: contact (номер чата), text, why; имя – {имя}, "
-                            "без ссылок; уходит после кнопки собственника",
+                            "без ссылок; цена – только согласованная через /ads-gate/price; уходит после кнопки собственника",
     "GET /ads-gate/offers": "что с предложениями: pending, approved, sent, rejected, stale, failed, unknown",
 }
 
