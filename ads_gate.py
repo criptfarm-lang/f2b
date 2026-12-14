@@ -1,5 +1,6 @@
 """
-Посредник для ИИ-агента Руслана Белова (доработка №55, Фаза 1 – только чтение).
+Посредник для ИИ-агента Руслана Белова (доработка №55). Здесь – ключ, журнал,
+лимиты и чтение; правки рекламы и планка бюджета – в ads_gate_write.py.
 
 Агент ходит сюда по HTTPS со своим ключом и видит статистику Директа и
 обезличенные сайт-лиды. Логинов в Директ, amoCRM и базу у него нет.
@@ -299,8 +300,10 @@ def add_routes(web_app, db, bot, owner_id: int):
                 return web.json_response({"error": "источник данных не ответил"}, status=502)
         return handler
 
+    import ads_gate_write as gw
+
     async def r_help(request):
-        return HELP
+        return {**HELP, **gw.HELP}
 
     async def r_campaigns(request):
         a, b = _period(request.query)
@@ -331,6 +334,8 @@ def add_routes(web_app, db, bot, owner_id: int):
     add("/ads-gate/leads", route("leads", r_leads))
     add(r"/ads-gate/lead/{id:\d{1,12}}", route("lead", r_lead))
     add("/ads-gate/weekly", route("weekly", r_weekly))
+    for method, path, action, fn in gw.routes(db):
+        web_app.router.add_route(method, path, route(action, fn))
 
 
 def register(app, db, owner_id: int):
@@ -342,6 +347,19 @@ def register(app, db, owner_id: int):
         elif arg == "off":
             close_keys(db, "закрыл собственник")
             await msg.reply_text("Доступ агента Руслана закрыт.")
+        elif arg == "undo" and len(context.args) > 1 and context.args[1].isdigit():
+            try:
+                await gw.undo(db, int(context.args[1]), "owner")
+                await msg.reply_text("Откатил.")
+            except GateError as e:
+                await msg.reply_text(e.text)
+        elif arg == "edits":
+            rows = db._fetchall(
+                "SELECT id, at AT TIME ZONE 'Europe/Moscow' AS at, actor, action, why, undone_at "
+                "FROM ads_gate_changes WHERE status='done' ORDER BY id DESC LIMIT 20")
+            await msg.reply_text("\n".join(
+                f"{r['id']}. {r['at']:%d.%m %H:%M} {r['action']} – {r['why'][:120]}"
+                + (" (откачено)" if r["undone_at"] else "") for r in rows) or "Правок не было.")
         elif arg == "log":
             rows = db._fetchall(
                 "SELECT action, count(*) AS n, max(at) AT TIME ZONE 'Europe/Moscow' AS last "
@@ -353,12 +371,24 @@ def register(app, db, owner_id: int):
             on = db._fetchone("SELECT created_at FROM ads_gate_keys WHERE closed_at IS NULL")
             await msg.reply_text(("Доступ открыт." if on else "Доступ закрыт.")
                                  + "\n/ads_gate key – новый ключ\n/ads_gate off – закрыть"
+                                   "\n/ads_gate edits – последние правки"
+                                   "\n/ads_gate undo N – откатить правку"
                                    "\n/ads_gate log – запросы за неделю")
 
     app.add_handler(CommandHandler(
         "ads_gate", cmd, filters=filters.ChatType.PRIVATE & filters.User(user_id=owner_id)))
+    import ads_gate_write as gw
     try:
         ensure_schema(db)
+        gw.ensure_schema(db)
     except Exception as e:
         logger.exception(f"ads_gate: ensure_schema упал: {e}")
+
+    async def _guard(context):
+        try:
+            await gw.guard(db, app.bot, owner_id)
+        except Exception as e:
+            logger.exception(f"ads_gate: сторож бюджета упал: {e}")
+
+    app.job_queue.run_repeating(_guard, interval=1800, first=120)
     logger.info("ads_gate: команда зарегистрирована")
