@@ -3,7 +3,8 @@
 
 Агент присылает номер контакта и текст. Собственник видит карточку с именем,
 каналом и концом переписки и жмёт «Отправить» или «Нет» (решение 14.12.2026:
-финальное согласие – у собственника). Без кнопки не уходит ничего.
+финальное согласие – у собственника). Если в тексте цена, её собственник уже
+согласовал, и карточка с кнопками идёт Руслану. Без кнопки не уходит ничего.
 
 После «Отправить» сообщение встаёт в очередь: предложения делят с агентом «Эф»
 дневные лимиты, паузы и окно каналов (sales_dialog, антиспам-правила 30.09.2026).
@@ -25,6 +26,7 @@ import ads_gate_chats as gc
 import ads_gate_prices as gp
 import sales_dialog as sd
 from ads_gate import GateError
+from moysklad import PDZ_MANAGER_TG_IDS
 
 logger = logging.getLogger(__name__)
 
@@ -58,6 +60,11 @@ def ensure_schema(db):
     db._execute(SCHEMA)
     db._execute("ALTER TABLE ads_gate_offers ADD COLUMN IF NOT EXISTS price_until DATE")
     gp.ensure_schema(db)
+
+
+def decider(offer: dict, owner_id: int) -> int:
+    """Кто жмёт «Отправить»: с согласованной ценой – Руслан, без цены – собственник."""
+    return PDZ_MANAGER_TG_IDS[gp.TAG] if offer["price_until"] else owner_id
 
 
 def _set(db, offer_id: int, frm: str, to: str, note: str = "", sent: bool = False) -> bool:
@@ -133,7 +140,8 @@ async def create(db, bot, owner_id: int, body) -> dict:
                      f"{(r['text'] or '[файл]')[:200]}" for r in reversed(chat[:4]))
     try:
         await bot.send_message(
-            owner_id, f"Агент Руслана предлагает написать клиенту: {c['name'] or inbound['contact_name']} "
+            decider({"price_until": price_until}, owner_id),
+            f"Агент Руслана предлагает написать клиенту: {c['name'] or inbound['contact_name']} "
                       f"({chat[0]['chat_type']})\nЗачем: {why.strip()[:300]}\n\nКонец переписки:\n{tail}"
                       f"\n\nТекст:\n{text}",
             reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("Отправить", callback_data=f"agof:y:{oid}"),
@@ -171,13 +179,13 @@ async def tick(db, bot, owner_id: int):
     for o in db._fetchall("SELECT * FROM ads_gate_offers WHERE status='approved' ORDER BY id"):
         if o["price_until"] and o["price_until"] < now.date():
             if _set(db, o["id"], "approved", "stale", "срок согласованной цены вышел"):
-                await bot.send_message(owner_id, f"Предложение №{o['id']} не отправил: срок согласованной цены вышел.")
+                await bot.send_message(decider(o, owner_id), f"Предложение №{o['id']} не отправил: срок согласованной цены вышел.")
             continue
         chat = _tail(db, [o["chat_id"]])
         if not chat or chat[0]["id"] != o["last_msg_id"] or \
                 datetime.now(timezone.utc) - o["decided_at"] > APPROVED_TTL:
             if _set(db, o["id"], "approved", "stale", "в чате новое сообщение или прошло 3 дня"):
-                await bot.send_message(owner_id, f"Предложение №{o['id']} не отправил: в чате появилось новое "
+                await bot.send_message(decider(o, owner_id), f"Предложение №{o['id']} не отправил: в чате появилось новое "
                                                  "сообщение или прошло больше 3 дней.")
             continue
         reply = not chat[0]["is_outbound"] and \
@@ -195,7 +203,7 @@ async def tick(db, bot, owner_id: int):
             status, note = await _send(s, o)
         _set(db, o["id"], "sending", status, "ответ" if reply and status == "sent" else note)
         if status != "sent":
-            await bot.send_message(owner_id, f"Предложение №{o['id']}: {note}. Повторно не отправляю, "
+            await bot.send_message(decider(o, owner_id), f"Предложение №{o['id']}: {note}. Повторно не отправляю, "
                                              "проверьте чат.")
         return
 
@@ -223,7 +231,7 @@ async def _send(s, o: dict) -> tuple[str, str]:
 
 HELP = {
     "POST /ads-gate/offer": "предложить сообщение клиенту: contact (номер чата), text, why; имя – {имя}, "
-                            "без ссылок; цена – только согласованная через /ads-gate/price; уходит после кнопки собственника",
+                            "без ссылок; цена – только согласованная через /ads-gate/price; уходит после кнопки: с ценой – Руслана, без цены – собственника",
     "GET /ads-gate/offers": "что с предложениями: pending, approved, sent, rejected, stale, failed, unknown",
 }
 
@@ -245,15 +253,15 @@ def routes(db, bot, owner_id: int) -> list:
 def register(app, db, owner_id: int):
     async def on_button(update, context):
         q = update.callback_query
-        if q.from_user.id != owner_id:
+        _, yes, oid = q.data.split(":")
+        o = db._fetchone("SELECT chat_type, price_until FROM ads_gate_offers WHERE id=%s", (int(oid),))
+        if not o or q.from_user.id != decider(o, owner_id):
             await q.answer()
             return
-        _, yes, oid = q.data.split(":")
         ok = _set(db, int(oid), "pending", "approved" if yes == "y" else "rejected")
         await q.answer()
         mark = ("В очереди на отправку" if yes == "y" else "Не отправляем") if ok else "Решение уже было"
         if ok and yes == "y":
-            o = db._fetchone("SELECT chat_type FROM ads_gate_offers WHERE id=%s", (int(oid),))
             paused = (sd.channel_policy(db).get("paused") or {}).get(o["chat_type"])
             if paused:
                 mark += f". Канал {o['chat_type']} на паузе ({paused}), уйдёт после снятия"
