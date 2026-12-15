@@ -6737,6 +6737,7 @@ def main():
     # логист, водители и владелец; постороннему команда ответит отказом.
     # Кириллические алиасы обязательны: у логиста в ходу именно они.
     ALLOWED_COMMANDS = {
+        "/day_plan",  # ежедневный план Белова – просмотр собственником
         "/start",
         # собственник: ключ агента Руслана (фильтр по id – в ads_gate)
         "/ads_gate",
@@ -7303,6 +7304,12 @@ def main():
         seal_watch.register(app, db)
     except Exception as e:
         logger.exception(f"seal_watch.register упал: {e}")
+    # Ежедневный план работы Белова в 09:00 (пока вслепую – собственнику), 15.12.2026.
+    try:
+        import manager_day_plan
+        manager_day_plan.register(app, db, OWNER_CHAT_ID)
+    except Exception as e:
+        logger.exception(f"manager_day_plan.register упал: {e}")
     # Посредник для ИИ-агента Руслана: реклама и обезличенные лиды (доработка №55).
     try:
         import ads_gate
