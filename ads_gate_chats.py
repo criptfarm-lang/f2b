@@ -13,13 +13,14 @@
 
 import re
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 import aiohttp
 
 import direct_report as dr
 from ads_gate import GateError, _cached
 from chat_anonymizer import anonymize
+from sales_dialog import MSK
 
 BELOV_AMO_ID = 12788698
 LIMIT_CHATS_PER_DAY = 40
@@ -153,54 +154,149 @@ async def deals(state: str, idle_days: int) -> dict:
     return {"state": state, "total": len(out), "deals": out[:300]}
 
 
+UNANSWERED_TEXT_DAYS = 3       # текст последнего сообщения – только по свежим неотвеченным
+_IMG, _VOICE = {"jpg", "jpeg", "png", "webp", "gif", "jfif", "heic"}, {"mpga", "mp3", "ogg", "oga", "m4a", "opus"}
+
+
+def _kind(r) -> str:
+    uri = r.get("content_uri")
+    if not uri:
+        return "text" if r.get("text") else "system"
+    ext = (re.search(r"\.([a-z0-9]{2,5})(?:\?|$)", uri.lower()) or [None, ""])[1]
+    return "photo" if ext in _IMG else "voice" if ext in _VOICE else "video" if ext == "mp4" else "document"
+
+
+def _iso(ts) -> str:
+    """sent_at в базе – UTC без зоны; наружу – московское время с зоной."""
+    return ts.replace(tzinfo=timezone.utc).astimezone(MSK).isoformat(timespec="seconds")
+
+
+def _bot_ids(db, ids: list[int]) -> set[int]:
+    """Исходящие, которые отправил агент «Эф» или очередь предложений, а не менеджер руками."""
+    if not ids:
+        return set()
+    return {r["id"] for r in db._fetchall(
+        "SELECT m.id FROM wazzup_messages m WHERE m.id = ANY(%s) AND m.is_outbound AND ("
+        "EXISTS (SELECT 1 FROM sales_dialog_messages d WHERE d.chat_id = m.chat_id AND d.sent_at IS NOT NULL "
+        "AND d.final_text = m.text) OR EXISTS (SELECT 1 FROM ads_gate_offers o WHERE o.chat_id = m.chat_id "
+        "AND o.sent_at IS NOT NULL AND o.text = m.text))", (ids,))}
+
+
+def _sender(r, bot: set[int]) -> str:
+    return "client" if not r["is_outbound"] else "bot" if r["id"] in bot else "manager"
+
+
+def _names(db, c: dict, rows: list[dict]) -> tuple[list[str], str | None]:
+    comp = db._fetchall("SELECT DISTINCT company_name, wazzup_name FROM wazzup_contact_map "
+                        "WHERE chat_id = ANY(%s)", (c["keys"],))
+    names = list(dict.fromkeys(n for n in [c["name"], *(r.get("contact_name") for r in rows),
+                                           *(x["wazzup_name"] for x in comp)] if n))
+    companies = [x["company_name"] for x in comp if x["company_name"]]
+    return names + companies[1:], companies[0] if companies else None
+
+
+async def _load_contact_deals():
+    rows = await _amo_all("/leads", {"with": "contacts"})
+    async with aiohttp.ClientSession() as s:
+        pipes = await dr.amo_get(s, "/leads/pipelines", {})
+    stages = {(p["id"], x["id"]): x["name"] for p in pipes.get("_embedded", {}).get("pipelines", [])
+              for x in p["_embedded"]["statuses"]}
+    out: dict[int, list] = {}
+    for l in sorted(rows, key=lambda l: -l["updated_at"]):
+        sid = l["status_id"]
+        d = {"id": l["id"], "stage": stages.get((l["pipeline_id"], sid), "?"),
+             "state": "won" if sid == dr.STATUS_WON else "lost" if sid == dr.STATUS_LOST else "open",
+             "responsible_id": l["responsible_user_id"]}
+        for c in l.get("_embedded", {}).get("contacts") or []:
+            out.setdefault(c["id"], []).append(d)
+    return out
+
+
+def can_open(db, contact_id: int) -> bool:
+    """Суточный лимит текстов: один контакт за сутки считается один раз, на всех ключах."""
+    seen = {r["params"] for r in db._fetchall(
+        "SELECT DISTINCT params FROM ads_gate_log WHERE action='chat_open' AND at > now() - interval '1 day'")}
+    if str(contact_id) in seen:
+        return True
+    if len(seen) >= LIMIT_CHATS_PER_DAY:
+        return False
+    db._execute("INSERT INTO ads_gate_log (key_id, action, params) VALUES (0,'chat_open',%s)", (str(contact_id),))
+    return True
+
+
 async def chats(db, idle_days: int) -> dict:
-    """Список чатов без текста: когда молчат и кто написал последним."""
+    """Список чатов. Текст последнего сообщения – только если клиент написал последним
+    за последние 3 дня и ему не ответили; идёт в суточный лимит чатов."""
     own = await _contacts()
     by_key = {k: cid for cid, c in own.items() for k in c["keys"]}
     rows = db._fetchall(
-        f"SELECT chat_id, count(*) FILTER (WHERE NOT is_outbound) AS n_in, "
-        f"count(*) FILTER (WHERE is_outbound) AS n_out, max(sent_at) AS last, "
-        f"(array_agg(is_outbound ORDER BY sent_at DESC))[1] AS last_out "
-        f"FROM wazzup_messages WHERE {_PRIVATE} AND chat_id = ANY(%s) GROUP BY chat_id",
-        (list(by_key),))
-    out = {}
+        f"SELECT DISTINCT ON (chat_id) id, chat_id, chat_type, text, is_outbound, sent_at, content_uri, contact_name, "
+        f"count(*) FILTER (WHERE NOT is_outbound) OVER w AS n_in, count(*) FILTER (WHERE is_outbound) OVER w AS n_out, "
+        f"max(sent_at) FILTER (WHERE NOT is_outbound) OVER w AS last_in, "
+        f"max(sent_at) FILTER (WHERE is_outbound) OVER w AS last_out "
+        f"FROM wazzup_messages WHERE {_PRIVATE} AND chat_id = ANY(%s) "
+        f"WINDOW w AS (PARTITION BY chat_id) ORDER BY chat_id, sent_at DESC, id DESC", (list(by_key),))
+    per: dict[int, dict] = {}
     for r in rows:
-        cid, ago = by_key[r["chat_id"]], _ago(r["last"])
-        c = out.get(cid)
-        if c is None:
-            c = out[cid] = {"id": cid, "from_client": 0, "from_us": 0, "silent_days": ago,
-                            "last_from": "мы" if r["last_out"] else "клиент"}
-        elif ago < c["silent_days"]:
-            c.update(silent_days=ago, last_from="мы" if r["last_out"] else "клиент")
-        c["from_client"] += r["n_in"]
-        c["from_us"] += r["n_out"]
-    res = sorted((c for c in out.values() if c["silent_days"] >= idle_days), key=lambda c: c["silent_days"])
-    return {"total": len(res), "chats": res}
+        cid = by_key[r["chat_id"]]
+        p = per.setdefault(cid, {"last": r, "n_in": 0, "n_out": 0, "in": None, "out": None})
+        if (r["sent_at"], r["id"]) > (p["last"]["sent_at"], p["last"]["id"]):
+            p["last"] = r
+        p["n_in"] += r["n_in"]
+        p["n_out"] += r["n_out"]
+        p["in"] = max(filter(None, [p["in"], r["last_in"]]), default=None)
+        p["out"] = max(filter(None, [p["out"], r["last_out"]]), default=None)
+    per = {cid: p for cid, p in per.items() if _ago(p["last"]["sent_at"]) >= idle_days}
+    bot = _bot_ids(db, [p["last"]["id"] for p in per.values()])
+    deals_of = await _cached("belov_contact_deals", _load_contact_deals)
+    now = datetime.now(timezone.utc).replace(tzinfo=None)
+    out = []
+    for cid, p in sorted(per.items(), key=lambda x: x[1]["last"]["sent_at"], reverse=True):
+        last = p["last"]
+        ds = deals_of.get(cid, [])
+        opened = [d for d in ds if d["state"] == "open"]
+        one = opened[0] if len(opened) == 1 else None
+        item = {"id": cid, "contact_responsible_id": BELOV_AMO_ID,
+                "from_client": p["n_in"], "from_us": p["n_out"], "silent_days": _ago(last["sent_at"]),
+                "last_from": "клиент" if not last["is_outbound"] else "мы",
+                "last_message_id": last["id"], "last_message_at": _iso(last["sent_at"]),
+                "last_message_type": _kind(last), "last_sender_type": _sender(last, bot),
+                "last_incoming_at": _iso(p["in"]) if p["in"] else None,
+                "last_outgoing_at": _iso(p["out"]) if p["out"] else None,
+                "deal_id": one["id"] if one else None, "deal_stage": one["stage"] if one else None,
+                "deal_responsible_id": one["responsible_id"] if one else None,
+                "deals": ds[:5], "last_message_text": None}
+        if not last["is_outbound"] and now - last["sent_at"] < timedelta(days=UNANSWERED_TEXT_DAYS):
+            if can_open(db, cid):
+                names, company = _names(db, own[cid], [last])
+                item["last_message_text"] = mask(last["text"] or "", names, company) or None
+            else:
+                item["text_hidden"] = "суточный лимит чатов исчерпан"
+        out.append(item)
+    return {"total": len(out), "chats": out}
 
 
 async def chat(db, contact_id: int) -> dict:
     c = (await _contacts()).get(contact_id)
     rows = db._fetchall(
-        f"SELECT m.chat_id, m.text, m.is_outbound, m.sent_at, m.content_uri, m.contact_name "
+        f"SELECT m.id, m.chat_id, m.text, m.is_outbound, m.sent_at, m.content_uri, m.contact_name "
         f"FROM wazzup_messages m WHERE {_PRIVATE} AND m.chat_id = ANY(%s) "
-        f"ORDER BY m.sent_at DESC LIMIT %s", (c["keys"], MAX_MESSAGES)) if c and c["keys"] else []
+        f"ORDER BY m.sent_at DESC, m.id DESC LIMIT %s", (c["keys"], MAX_MESSAGES)) if c and c["keys"] else []
     if not rows:
         raise GateError(404, "нет такого чата")
-    comp = db._fetchall("SELECT DISTINCT company_name, wazzup_name FROM wazzup_contact_map "
-                        "WHERE chat_id = ANY(%s)", (c["keys"],))
-    names = list(dict.fromkeys(n for n in [c["name"], *(r["contact_name"] for r in rows),
-                                           *(x["wazzup_name"] for x in comp)] if n))
-    companies = [x["company_name"] for x in comp if x["company_name"]]
+    names, company = _names(db, c, rows)
+    bot = _bot_ids(db, [r["id"] for r in rows if r["is_outbound"]])
     return {"id": contact_id, "messages": [
-        {"days_ago": _ago(r["sent_at"]), "from": "мы" if r["is_outbound"] else "клиент",
-         "text": mask(r["text"], names + companies[1:], companies[0] if companies else None)
-                 or ("[файл]" if r["content_uri"] else "")}
+        {"message_id": r["id"], "at": _iso(r["sent_at"]), "days_ago": _ago(r["sent_at"]),
+         "from": "мы" if r["is_outbound"] else "клиент", "sender_type": _sender(r, bot), "type": _kind(r),
+         "text": mask(r["text"], names, company) or ("[файл]" if r["content_uri"] else "")}
         for r in reversed(rows)]}
 
 
 HELP = {
     "GET /ads-gate/deals?state=open&idle_days=14": "сделки Руслана без движения; state: open, lost, won (lost и won – за год)",
-    "GET /ads-gate/chats?idle_days=30": "чаты его клиентов: сколько дней молчат, кто написал последним",
+    "GET /ads-gate/chats?idle_days=30": "чаты его клиентов: время, тип и отправитель последнего сообщения, сделки; "
+                                        "текст – только если клиент написал за 3 дня и ему не ответили (в лимите чатов)",
     "GET /ads-gate/chat/{номер}": f"последние {MAX_MESSAGES} сообщений без имён, телефонов, сумм и дат; "
                                   f"до {LIMIT_CHATS_PER_DAY} чатов в сутки",
 }
@@ -228,15 +324,8 @@ def routes(db) -> list:
 
     async def r_chat(request):
         cid = int(request.match_info["contact"])
-        # Счёт по журналу за сутки на всех ключах: новый ключ лимит не обнуляет.
-        seen = {r["params"] for r in db._fetchall(
-            "SELECT DISTINCT params FROM ads_gate_log WHERE action='chat_open' "
-            "AND at > now() - interval '1 day'")}
-        if str(cid) not in seen:
-            if len(seen) >= LIMIT_CHATS_PER_DAY:
-                raise GateError(429, f"не больше {LIMIT_CHATS_PER_DAY} чатов в сутки")
-            db._execute("INSERT INTO ads_gate_log (key_id, action, params) VALUES (0,'chat_open',%s)",
-                        (str(cid),))
+        if not can_open(db, cid):
+            raise GateError(429, f"не больше {LIMIT_CHATS_PER_DAY} чатов в сутки")
         return await chat(db, cid)
 
     return [("GET", "/ads-gate/deals", "deals", r_deals),
