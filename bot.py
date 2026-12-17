@@ -191,8 +191,30 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     chat_id = update.effective_chat.id
     # Блокировка (уволенные) раньше закрывала только свободный текст — /start отдавал
     # меню как ни в чём не бывало. Закрываем и вход в меню (собственник, 2026-08-04).
-    if user and db.is_user_blocked(user.id):
+    _drv_invite = bool(context.args and context.args[0].startswith("drv_"))
+    if user and db.is_user_blocked(user.id) and not _drv_invite:  # приглашение логиста снимает блок
         await update.message.reply_text("⛔ Доступ ограничен. Обратитесь к руководителю.")
+        return
+    # Личная ссылка водителя из «Развозки» (17.12.2026): /start drv_<код>.
+    if user and chat_id == user.id and context.args and context.args[0].startswith("drv_"):
+        import driver_invite
+        res = driver_invite.bind(db, context.args[0][4:], user)
+        if not res:
+            await update.message.reply_text(
+                "Ссылка устарела или уже использована. Попросите логиста прислать новую.")
+            return
+        import driver_checklist as _dc
+        await update.message.reply_text(
+            f"👋 {res['fio']}, вы подключены как водитель машины.\n"
+            "Рейс и реестр развоза – в меню ниже. Команды: /рейс, /реестр.",
+            reply_markup=_dc.driver_menu_keyboard())
+        try:
+            await context.bot.send_message(
+                int(os.getenv("LOGIST_CHAT_ID", "1296942948")),
+                f"✅ Водитель {res['fio']} (@{user.username or user.id}) подключился к боту "
+                f"и привязан к машине {__import__('route_registry').unit_title(res['unit_id'])}.")
+        except Exception as e:
+            logger.warning(f"driver_invite: уведомление логисту не ушло: {e}")
         return
     # Вход по паролю (17.12.2026): посторонний без пароля в бот не попадает.
     if user and chat_id == user.id:
