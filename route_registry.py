@@ -35,9 +35,11 @@ _MSK = timezone(timedelta(hours=3))
 
 WIALON_BASE = "https://app.gpsnetwork.ru/wialon/ajax.html"
 RESOURCE_ID = 26208
-UNITS = {26209: "В 970 СВ 797", 26210: "К 459 ХК 797", 26695: "Е 898 СР 797"}
+UNITS = {26209: "В 970 СВ 797", 26210: "К 459 ХК 797", 26695: "Е 898 СР 797",
+         28198: "С 876 ВМ 997"}  # Портер С876ВМ – с 17.12.2026, водитель Максим Козлов
 # Марки — для шапки сообщения складу (собственник, 2026-08-04): «KIA BONGO III — В 970 СВ 797».
-UNIT_MODELS = {26209: "KIA BONGO III", 26210: "Hyundai Porter", 26695: "Lada Ларгус"}
+UNIT_MODELS = {26209: "KIA BONGO III", 26210: "Hyundai Porter", 26695: "Lada Ларгус",
+               28198: "Hyundai Porter"}
 
 
 def unit_title(uid) -> str:
@@ -868,6 +870,7 @@ _OUR_PICKUP_CARS = {
     "c1136692-f693-11f0-0a80-147c0004c634",  # KIA BONGO III (В 970 СВ / 797)
     "e8a8abdb-b264-11f0-0a80-17240021276f",  # Hyundai Porter 2 (К 459 ХК / 797)
     "da849c4f-0663-11f1-0a80-09cc000ab1fd",  # LADA LARGUS (Е 898 СР / 797)
+    "d9765727-efd6-11f1-0a80-22de00144257",  # Hyundai Porter 2 (C 876 BM / 997), с 17.12.2026
 }
 _ATTR_PICKUP_CAR = "Автомобиль на Доверенность"
 _ATTR_PICKUP_ADDR = "Адрес забора"
