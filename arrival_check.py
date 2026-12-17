@@ -185,7 +185,9 @@ async def fetch_received_sums(session, today: date) -> dict[str, float]:
     })
     sums: dict[str, float] = {}
     for s in rows:
-        if not s.get("applicable"):
+        # Снятая с проведения приёмка с возвратом поставщику: товар приходил и его вернули
+        # (00753 ЭКОР-ФИШ, 16.12.2026) – заказ не просрочен, считаем полученным.
+        if not s.get("applicable") and not s.get("returns"):
             continue
         po = s.get("purchaseOrder")
         if not po:
