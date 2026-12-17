@@ -1811,10 +1811,41 @@ class Database:
                FROM manager_chats ORDER BY request_count DESC"""
         )
 
-    def get_manager_chat_id(self, name_fragment: str) -> int:
-        """Ищет chat_id менеджера по части имени."""
+    # ─── Вход в бот по паролю (17.12.2026, решение Виктора) ───────────────────
+    # Посторонний нажал /start (@Alex41593) и попал в manager_chats. Теперь /start
+    # без пароля пускает только уже допущенных (start_ok) и водителей. Пароль –
+    # bot_settings.start_password, задаётся руководителем.
+    def start_gate_init(self):
+        self._execute("ALTER TABLE manager_chats ADD COLUMN IF NOT EXISTS start_ok BOOLEAN")
+        if not self._fetchone("SELECT 1 FROM bot_settings WHERE key='start_gate_backfill'", ()):
+            # Все, кто был в списке на момент включения и не заблокирован, – допущены
+            # (список разобран с Виктором 17.12.2026).
+            self._execute("UPDATE manager_chats SET start_ok=TRUE "
+                          "WHERE coalesce(is_blocked,false)=false", ())
+            self._execute("INSERT INTO bot_settings (key, value) VALUES ('start_gate_backfill', '1') "
+                          "ON CONFLICT (key) DO NOTHING", ())
+
+    def is_start_ok(self, user_id: int) -> bool:
         row = self._fetchone(
-            "SELECT user_id FROM manager_chats WHERE LOWER(full_name) LIKE LOWER(%s) LIMIT 1",
+            "SELECT start_ok, is_blocked FROM manager_chats WHERE user_id=%s", (user_id,))
+        return bool(row and row.get("start_ok") and not row.get("is_blocked"))
+
+    def set_start_ok(self, user_id: int, full_name: str):
+        self._execute(
+            """INSERT INTO manager_chats (user_id, full_name, start_ok, updated_at)
+               VALUES (%s, %s, TRUE, NOW())
+               ON CONFLICT (user_id) DO UPDATE SET start_ok=TRUE, full_name=%s, updated_at=NOW()""",
+            (user_id, full_name, full_name))
+
+    def start_password(self) -> str:
+        row = self._fetchone("SELECT value FROM bot_settings WHERE key='start_password'", ())
+        return (row or {}).get("value") or ""
+
+    def get_manager_chat_id(self, name_fragment: str) -> int:
+        """Ищет chat_id менеджера по части имени (только допущенные и не заблокированные)."""
+        row = self._fetchone(
+            "SELECT user_id FROM manager_chats WHERE LOWER(full_name) LIKE LOWER(%s) "
+            "AND coalesce(start_ok,false) AND NOT coalesce(is_blocked,false) LIMIT 1",
             (f"%{name_fragment}%",)
         )
         return row["user_id"] if row else None

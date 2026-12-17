@@ -155,6 +155,10 @@ QUIZ_BASE_URL = os.getenv("QUIZ_BASE_URL", "")  # https://викторина-xxx
 
 # ─── Инициализация БД ────────────────────────────────────────────────────────
 db = Database()
+try:
+    db.start_gate_init()  # вход в бот по паролю (17.12.2026)
+except Exception as _e:
+    logging.getLogger(__name__).error(f"start_gate_init: {_e}")
 
 # ─── Определяем обращение к боту ─────────────────────────────────────────────
 BOT_TRIGGERS = ["эф,", "эф ", "бот,", "бот ", "@эф", "bot,", "bot ", "@f2b_assistant_bot", "@f2b_assistant"]
@@ -190,7 +194,21 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if user and db.is_user_blocked(user.id):
         await update.message.reply_text("⛔ Доступ ограничен. Обратитесь к руководителю.")
         return
+    # Вход по паролю (17.12.2026): посторонний без пароля в бот не попадает.
     if user and chat_id == user.id:
+        import driver_checklist as _dc
+        known = db.is_start_ok(user.id) or _dc.is_registered_driver(user.id)
+        if not known:
+            pwd = db.start_password()
+            given = (context.args[0] if context.args else "").strip()
+            if not pwd or given != pwd:
+                logger.warning(f"cmd_start: отказ без пароля chat_id={chat_id} "
+                               f"name={user.full_name} username={user.username}")
+                await update.message.reply_text(
+                    "Бот только для сотрудников F2B. Вход: /start пароль – пароль у руководителя.")
+                return
+            db.set_start_ok(user.id, user.full_name)
+            logger.info(f"cmd_start: вход по паролю chat_id={chat_id} name={user.full_name}")
         db.save_manager_chat_id(user.id, user.full_name)
         logger.info(f"cmd_start: сохранён chat_id={chat_id} name={user.full_name}")
     # Диплинк из QR реестра: /start chk_<demand_id> → сразу карточка точки (приёмка)
