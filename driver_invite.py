@@ -1,7 +1,7 @@
 """Привязка водителя к машине по личной ссылке из «Развозки» (17.12.2026).
 
 Логист на razvozka.f2b.group/drivers жмёт «Пригласить» → ссылка t.me/<бот>?start=drv_<код>.
-Водитель жмёт «Запустить» → эта функция: код живой (7 дней, не использован) →
+Водитель жмёт «Запустить» → эта функция: код живой (не использован и не заменён; срока нет) →
 прежние водители машины сняты, этот – активный водитель машины, вход в бот без пароля.
 Таблицы: driver_invites (создаёт «Развозка»), drivers. План:
 plans/2026-12-17-водители-машин-в-развозке.md (второй мозг).
@@ -9,14 +9,12 @@ plans/2026-12-17-водители-машин-в-развозке.md (второ�
 import logging
 
 logger = logging.getLogger(__name__)
-INVITE_DAYS = 7
 
 
 def bind(db, code: str, user) -> dict | None:
-    """Возвращает {'unit_id', 'fio'} при успехе, None – код не найден/просрочен/использован."""
+    """Возвращает {'unit_id', 'fio'} при успехе, None – код не найден, отменён или использован."""
     inv = db._fetchone(
-        "SELECT code, unit_id, fio FROM driver_invites WHERE code=%s AND used_at IS NULL "
-        "AND created_at > now() - make_interval(days => %s)", (code, INVITE_DAYS))
+        "SELECT code, unit_id, fio FROM driver_invites WHERE code=%s AND used_at IS NULL", (code,))
     if not inv:
         return None
     uid, fio = inv["unit_id"], inv["fio"]
