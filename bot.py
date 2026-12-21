@@ -7350,6 +7350,12 @@ def main():
         manager_day_plan.register(app, db, OWNER_CHAT_ID)
     except Exception as e:
         logger.exception(f"manager_day_plan.register упал: {e}")
+    # Согласия с форм сайта в карточку amo и журнал (21.12.2026).
+    try:
+        import site_consent
+        site_consent.register(app, db)
+    except Exception as e:
+        logger.exception(f"site_consent.register упал: {e}")
     # Посредник для ИИ-агента Руслана: реклама и обезличенные лиды (доработка №55).
     try:
         import ads_gate
