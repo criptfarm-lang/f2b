@@ -307,7 +307,233 @@ async def campaign_resume(p):
     return {"campaign_id": cid}, {"action": "campaign_suspend", "campaign_id": cid}
 
 
+# ─── Просьба Руслана 22.12.2026: регионы, группы, правка объявлений, расписание,
+#     корректировки, стратегия. Тоже без согласования, с откатом. ──────────────
+
+def _regions(p: dict) -> list[int]:
+    v = p.get("region_ids")
+    if not isinstance(v, list) or not 1 <= len(v) <= 200 or \
+            not all(isinstance(x, int) and not isinstance(x, bool) and x != 0 for x in v):
+        raise GateError(400, "region_ids: номера регионов Директа, минус – исключить")
+    return list(dict.fromkeys(v))
+
+
+async def _group(gid: int) -> dict:
+    gs = await _all("adgroups", "AdGroups", {"Ids": [gid]},
+                    FieldNames=["Id", "Name", "CampaignId", "RegionIds"])
+    if not gs:
+        raise GateError(404, "нет такой группы")
+    return gs[0]
+
+
+async def group_regions(p):
+    gid, regions = _int(p, "group_id"), _regions(p)
+    old = (await _group(gid))["RegionIds"]
+    _ids(await call("adgroups", "update", {"AdGroups": [{"Id": gid, "RegionIds": regions}]}),
+         "UpdateResults")
+    return {"was": old, "now": regions}, {"action": "group_regions", "group_id": gid, "region_ids": old}
+
+
+async def group_add(p):
+    """Новая группа в действующей кампании; ключи и объявления – отдельными действиями."""
+    cid, regions, name = _int(p, "campaign_id"), _regions(p), p.get("name")
+    if not isinstance(name, str) or not 2 <= len(name.strip()) <= 255:
+        raise GateError(400, "name: название группы")
+    await _campaign(cid)
+    group = {"Name": name.strip(), "CampaignId": cid, "RegionIds": regions,
+             "UnifiedAdGroup": {"OfferRetargeting": "NO"}}
+    if p.get("negative_words"):
+        group["NegativeKeywords"] = {"Items": _list(p, "negative_words")}
+    ok, _ = _ids(await call("adgroups", "add", {"AdGroups": [group]}), "AddResults")
+    return {"group_id": ok[0]}, {"action": "_group_delete", "ids": ok}
+
+
+async def _group_delete(p):
+    """Группа, которая уже показывалась, не удаляется: останавливаем её объявления."""
+    try:
+        ok, _ = _ids(await call("adgroups", "delete", {"SelectionCriteria": {"Ids": p["ids"]}}),
+                     "DeleteResults")
+        return {"deleted": ok}, None
+    except GateError:
+        ads = await _all("ads", "Ads", {"AdGroupIds": p["ids"]}, FieldNames=["Id"])
+        if ads:
+            await call("ads", "suspend", {"SelectionCriteria": {"Ids": [a["Id"] for a in ads]}})
+        return {"suspended_ads": [a["Id"] for a in ads]}, None
+
+
+AD_FIELDS = {"title": "Title", "title2": "Title2", "text": "Text", "href": "Href"}
+
+
+async def ad_update(p):
+    aid = _int(p, "ad_id")
+    want = {AD_FIELDS[k]: (_href(p) if k == "href" else p[k]) for k in AD_FIELDS if k in p}
+    if not want or not all(isinstance(v, str) and v for v in want.values()):
+        raise GateError(400, "укажите title, title2, text или href")
+    ads = await _all("ads", "Ads", {"Ids": [aid]}, FieldNames=["Id"],
+                     TextAdFieldNames=list(AD_FIELDS.values()))
+    cur = (ads[0].get("TextAd") if ads else None) or {}
+    if not cur:
+        raise GateError(404, "нет такого текстового объявления")
+    old = {k: v for k, v in cur.items() if k in want}
+    _ids(await call("ads", "update", {"Ads": [{"Id": aid, "TextAd": want}]}), "UpdateResults")
+    return {"was": old, "now": want, "state": "уйдёт на модерацию"}, {
+        "action": "_ad_restore", "ad_id": aid, "text_ad": old}
+
+
+async def _ad_restore(p):
+    """Откат правки объявления: пустое прежде поле (второй заголовок) снова пустое."""
+    _ids(await call("ads", "update", {"Ads": [{"Id": p["ad_id"], "TextAd": p["text_ad"]}]}),
+         "UpdateResults")
+    return {"restored": p["text_ad"]}, None
+
+
+_DAY = re.compile(r"^[1-7](,(0|[1-9]\d|1\d\d|200)){24}$")
+
+
+async def campaign_schedule(p):
+    """items: 7 строк «день,ч0,…,ч23», 0 – не показывать, 10–200 – % ставки (как в API)."""
+    cid, items = _int(p, "campaign_id"), p.get("items")
+    if not isinstance(items, list) or not 1 <= len(items) <= 7 or \
+            not all(isinstance(x, str) and _DAY.match(x) for x in items):
+        raise GateError(400, "items: строки «1,100,…,100» – день недели и 24 часа, 0 или 10–200")
+    c = (await call("campaigns", "get", {"SelectionCriteria": {"Ids": [cid]},
+                                        "FieldNames": ["Id", "TimeTargeting"]})).get("Campaigns")
+    if not c:
+        raise GateError(404, "нет такой кампании или Директ не даёт её менять")
+    tt = c[0].get("TimeTargeting") or {}
+    old = (tt.get("Schedule") or {}).get("Items") or []
+    weekends = tt.get("ConsiderWorkingWeekends") or "YES"
+    if "working_weekends" in p:
+        weekends = "YES" if p["working_weekends"] else "NO"
+    new = {"Schedule": {"Items": items}, "ConsiderWorkingWeekends": weekends}
+    _ids(await call("campaigns", "update", {"Campaigns": [{"Id": cid, "TimeTargeting": new}]}),
+         "UpdateResults")
+    back = {"action": "campaign_schedule", "campaign_id": cid, "items": old}
+    if "ConsiderWorkingWeekends" in tt:
+        back["working_weekends"] = tt["ConsiderWorkingWeekends"] == "YES"
+    return {"was": old, "now": items}, back if old else None
+
+
+MOD_KINDS = {"mobile": "MobileAdjustment", "desktop": "DesktopAdjustment",
+             "tablet": "TabletAdjustment", "regional": "RegionalAdjustments",
+             "demographics": "DemographicsAdjustments"}
+
+
+def _mod_body(m: dict) -> dict:
+    """{kind, bid_modifier, region_id? / gender? age?} → корректировка в виде API."""
+    kind, v = m.get("kind"), m.get("bid_modifier")
+    if kind not in MOD_KINDS or isinstance(v, bool) or not isinstance(v, int) or not 0 <= v <= 1300:
+        raise GateError(400, "kind: " + ", ".join(MOD_KINDS) + "; bid_modifier: 0–1300 (%)")
+    if kind == "regional":
+        return {"RegionalAdjustments": [{"RegionId": _int(m, "region_id"), "BidModifier": v}]}
+    if kind == "demographics":
+        d = {"BidModifier": v}
+        if m.get("gender"):
+            d["Gender"] = m["gender"]
+        if m.get("age"):
+            d["Age"] = m["age"]
+        return {"DemographicsAdjustments": [d]}
+    return {MOD_KINDS[kind]: {"BidModifier": v}}
+
+
+async def bid_modifier_add(p):
+    cid = _int(p, "campaign_id")
+    body = {"CampaignId": cid, **_mod_body(p)}
+    if p.get("group_id"):
+        body = {"AdGroupId": _int(p, "group_id"), **_mod_body(p)}
+    r = await call("bidmodifiers", "add", {"BidModifiers": [body]})
+    ids, bad = [], []
+    for x in r.get("AddResults") or []:
+        if x.get("Errors"):
+            bad += [e.get("Message", "") for e in x["Errors"]]
+        ids += x.get("Ids") or []
+    if not ids:
+        raise GateError(400, "Директ отклонил: " + ("; ".join(bad) or "без объяснения"))
+    return {"ids": ids}, {"action": "_bid_modifiers_delete", "ids": ids}
+
+
+async def bid_modifier_set(p):
+    mid, v = _int(p, "id"), p.get("bid_modifier")
+    if isinstance(v, bool) or not isinstance(v, int) or not 0 <= v <= 1300:
+        raise GateError(400, "bid_modifier: 0–1300 (%)")
+    cur = await _all("bidmodifiers", "BidModifiers", {"Ids": [mid], "Levels": ["CAMPAIGN", "AD_GROUP"]},
+                     FieldNames=["Id"], **{f"{k}FieldNames": ["BidModifier"] for k in (
+                         "MobileAdjustment", "DesktopAdjustment", "TabletAdjustment",
+                         "RegionalAdjustment", "DemographicsAdjustment")})
+    old = next((x["BidModifier"] for c in cur for x in c.values()
+                if isinstance(x, dict) and "BidModifier" in x), None)
+    if old is None:
+        raise GateError(404, "нет такой корректировки")
+    _ids(await call("bidmodifiers", "set", {"BidModifiers": [{"Id": mid, "BidModifier": v}]}),
+         "SetResults")
+    return {"was": old, "now": v}, {"action": "bid_modifier_set", "id": mid, "bid_modifier": old}
+
+
+async def _bid_modifiers_delete(p):
+    ok, _ = _ids(await call("bidmodifiers", "delete", {"SelectionCriteria": {"Ids": p["ids"]}}),
+                 "DeleteResults")
+    return {"ids": ok}, None
+
+
+STRATEGIES = {
+    # тип: поле параметров и что в нём можно задать (рубли → микро)
+    "AVERAGE_CPA": ("AverageCpa", {"target_cpa_rub": "AverageCpa", "max_click_rub": "BidCeiling"}),
+    "PAY_FOR_CONVERSION": ("PayForConversion", {"target_cpa_rub": "Cpa"}),
+    "WB_MAXIMUM_CONVERSION_RATE": ("WbMaximumConversionRate", {"max_click_rub": "BidCeiling"}),
+    "WB_MAXIMUM_CLICKS": ("WbMaximumClicks", {"max_click_rub": "BidCeiling"}),
+    "AVERAGE_CPC": ("AverageCpc", {"avg_click_rub": "AverageCpc"}),
+}
+GOAL_ID = 545113678   # «Заявка» в Метрике
+
+
+async def campaign_strategy(p):
+    """Смена типа стратегии на поиске. Недельный лимит обязателен – планка месяца."""
+    cid, kind = _int(p, "campaign_id"), p.get("type")
+    if kind not in STRATEGIES:
+        raise GateError(400, "type: " + ", ".join(STRATEGIES))
+    weekly = _rub(p, "weekly_limit_rub")
+    c, cs = await _campaign(cid)
+    st, _ = _strategy(c)
+    old_search = st.get("Search") or {}
+    if weekly > _weekly(c) and c["State"] not in STOPPED:
+        await _check_room(cs, cid, weekly)
+    key, allowed = STRATEGIES[kind]
+    inner = {"WeeklySpendLimit": int(weekly * MICRO)}
+    for n, f in allowed.items():
+        if n in p:
+            inner[f] = int(_rub(p, n) * MICRO)
+    if kind in ("AVERAGE_CPA", "PAY_FOR_CONVERSION", "WB_MAXIMUM_CONVERSION_RATE"):
+        inner["GoalId"] = GOAL_ID
+        if kind != "WB_MAXIMUM_CONVERSION_RATE" and "target_cpa_rub" not in p:
+            raise GateError(400, "target_cpa_rub: цена заявки обязательна")
+    if kind == "AVERAGE_CPC" and "avg_click_rub" not in p:
+        raise GateError(400, "avg_click_rub: средняя цена клика обязательна")
+    new = {**st, "Search": {"BiddingStrategyType": kind, key: inner}}
+    _ids(await call("campaigns", "update", {"Campaigns": [
+        {"Id": cid, "UnifiedCampaign": {"BiddingStrategy": new}}]}), "UpdateResults")
+    return {"was": old_search, "now": new["Search"]}, {
+        "action": "_strategy_restore", "campaign_id": cid, "search": old_search}
+
+
+async def _strategy_restore(p):
+    c, _ = await _campaign(p["campaign_id"])
+    st, _ = _strategy(c)
+    search = json.loads(json.dumps(p["search"]))
+    for v in search.values():
+        if isinstance(v, dict):
+            v.pop("ExplorationBudget", None)
+            for k in [k for k, x in v.items() if x is None]:
+                v.pop(k)
+    _ids(await call("campaigns", "update", {"Campaigns": [
+        {"Id": p["campaign_id"], "UnifiedCampaign": {"BiddingStrategy": {**st, "Search": search}}}]}),
+        "UpdateResults")
+    return {"restored": search}, None
+
+
 ACTIONS = {
+    "group_regions": group_regions, "group_add": group_add, "ad_update": ad_update,
+    "campaign_schedule": campaign_schedule, "campaign_strategy": campaign_strategy,
+    "bid_modifier_add": bid_modifier_add, "bid_modifier_set": bid_modifier_set,
     "negatives_add": negatives_add, "negatives_remove": negatives_remove,
     "keywords_add": keywords_add,
     "keywords_suspend": _toggle("keywords", "suspend", "keywords_resume"),
@@ -319,7 +545,9 @@ ACTIONS = {
     "campaign_suspend": campaign_suspend, "campaign_resume": campaign_resume,
 }
 # Нужны только откату, снаружи недоступны.
-INTERNAL = {"_keywords_delete": _keywords_delete, "_ads_remove": _ads_remove}
+INTERNAL = {"_keywords_delete": _keywords_delete, "_ads_remove": _ads_remove,
+            "_group_delete": _group_delete, "_bid_modifiers_delete": _bid_modifiers_delete,
+            "_strategy_restore": _strategy_restore, "_ad_restore": _ad_restore}
 
 
 async def execute(db, actor: str, action: str, params: dict, why: str = "") -> dict:
@@ -397,19 +625,38 @@ async def topup_request(db, bot, owner_id: int, body) -> dict:
 
 async def structure() -> dict:
     cs = await get_campaigns()
-    crit = {"CampaignIds": [c["Id"] for c in cs]}
+    ids = [c["Id"] for c in cs]
+    crit = {"CampaignIds": ids}
     b = await budget_state(cs)
+    tt = {c["Id"]: c.get("TimeTargeting") for c in (await call("campaigns", "get", {
+        "SelectionCriteria": {"Ids": ids}, "FieldNames": ["Id", "TimeTargeting"]})).get("Campaigns") or []}
     groups = await _all("adgroups", "AdGroups", crit,
-                        FieldNames=["Id", "Name", "CampaignId", "NegativeKeywords"])
+                        FieldNames=["Id", "Name", "CampaignId", "RegionIds", "NegativeKeywords"])
     words = await _all("keywords", "Keywords", crit, FieldNames=[
         "Id", "Keyword", "AdGroupId", "State", "Status", "AutotargetingCategories"])
     ads = await _all("ads", "Ads", crit, FieldNames=["Id", "AdGroupId", "State", "Status"],
                      TextAdFieldNames=["Title", "Title2", "Text", "Href"])
-    return {"weekly_room_rub": round(b["weekly_room"]),
+    mods = await _all("bidmodifiers", "BidModifiers", {**crit, "Levels": ["CAMPAIGN", "AD_GROUP"]},
+                      FieldNames=["Id", "CampaignId", "AdGroupId", "Level", "Type"],
+                      MobileAdjustmentFieldNames=["BidModifier"],
+                      DesktopAdjustmentFieldNames=["BidModifier"],
+                      TabletAdjustmentFieldNames=["BidModifier"],
+                      RegionalAdjustmentFieldNames=["RegionId", "BidModifier"],
+                      DemographicsAdjustmentFieldNames=["Gender", "Age", "BidModifier"])
+    today = _today()
+    month = await campaigns(today.replace(day=1), today)
+    known = {str(i) for i in ids}
+    hidden = [{"id": int(i), "name": c.get("name"), "month_cost_rub": c.get("cost_rub"),
+               "note": "«Мастер кампаний»: API Директа не отдаёт и не меняет его настройки, "
+                       "только расход; правит Виктор в кабинете"}
+              for i, c in month["campaigns"].items() if i not in known]
+    return {"weekly_room_rub": round(b["weekly_room"]), "month_spent_rub": round(b["spent"]),
             "campaigns": [{"id": c["Id"], "name": c["Name"], "state": c["State"],
-                           "weekly_limit_rub": _weekly(c), "strategy": _strategy(c)[0].get("Search")}
+                           "weekly_limit_rub": _weekly(c),
+                           "strategy": _strategy(c)[0], "schedule": tt.get(c["Id"])}
                           for c in cs],
-            "groups": groups, "keywords": words, "ads": ads}
+            "master_campaigns": hidden,
+            "groups": groups, "keywords": words, "ads": ads, "bid_modifiers": mods}
 
 
 async def queries(d_from, d_to) -> dict:
@@ -460,7 +707,7 @@ def changes(db) -> dict:
 
 
 HELP = {
-    "GET /ads-gate/structure": "кампании, группы, ключи, минус-слова, объявления и свободный недельный лимит",
+    "GET /ads-gate/structure": "кампании (стратегия, расписание), группы (регионы), ключи, минус-слова, объявления, корректировки, расход «Мастера кампаний», свободный недельный лимит",
     "GET /ads-gate/queries?from=&to=": "поисковые запросы с расходом и заявками",
     "GET /ads-gate/changes": "последние 100 правок",
     "POST /ads-gate/do": {
@@ -471,7 +718,16 @@ HELP = {
         "autotargeting": "keyword_id, categories{" + ", ".join(CATEGORIES) + "}",
         "ad_add": "group_id, title, title2?, text, href (только https://f2b.group)",
         "campaign_set": "campaign_id, weekly_limit_rub?, target_cpa_rub?, max_click_rub?",
-        "campaign_suspend / campaign_resume": "campaign_id"},
+        "campaign_suspend / campaign_resume": "campaign_id",
+        "group_regions": "group_id, region_ids[] (минус – исключить регион)",
+        "group_add": "campaign_id, name, region_ids[], negative_words[]?",
+        "ad_update": "ad_id, title? title2? text? href? (уходит на модерацию)",
+        "campaign_schedule": "campaign_id, items[] «день,ч0..ч23» (0 или 10–200 %), working_weekends?",
+        "bid_modifier_add": "campaign_id, group_id?, kind (mobile/desktop/tablet/regional/demographics), "
+                            "bid_modifier 0–1300, region_id? gender? age?",
+        "bid_modifier_set": "id, bid_modifier",
+        "campaign_strategy": "campaign_id, type (" + ", ".join(STRATEGIES) + "), weekly_limit_rub, "
+                             "target_cpa_rub? max_click_rub? avg_click_rub?"},
     "POST /ads-gate/undo/{id}": "откатить свою правку",
     "POST /ads-gate/topup": "заявка на счёт для пополнения: amount_rub, why; не чаще раза в сутки",
     "budget": f"{MONTH_BUDGET_RUB} ₽ в месяц на весь Директ, выше посредник не пустит; "
