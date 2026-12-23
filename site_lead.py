@@ -27,7 +27,7 @@ import site_consent as sc
 logger = logging.getLogger(__name__)
 
 PIPELINE = 10873622
-TAG = {"price": "сайт", "request": "сайт заявка"}
+TAG = {"price": 782551, "request": 782507}   # теги «сайт», «сайт заявка» (новые через API создать нельзя)
 FORM_NAME = {"price": "Получить прайс", "request": "Заявка"}
 ORIGINS = {"https://f2b.group", "https://www.f2b.group"}
 RATE_N, RATE_WIN = 5, 600        # с одного адреса – 5 заявок за 10 минут
@@ -163,7 +163,7 @@ async def push(db, row: dict) -> int:
             lead_id = full["id"]
             tags = [{"id": t["id"]} for t in (full.get("_embedded") or {}).get("tags") or []]
             await sc._req("PATCH", f"/leads/{lead_id}",
-                          json={"_embedded": {"tags": tags + [{"name": TAG[row["form"]]}]}})
+                          json={"_embedded": {"tags": tags + [{"id": TAG[row["form"]]}]}})
             break
     if not lead_id:
         cf = [{"field_id": fid, "values": [{"value": x[k]}]} for k, fid in {**UTM_TRACK, **UTM_TEXT}.items() if x.get(k)]
@@ -171,7 +171,7 @@ async def push(db, row: dict) -> int:
             "name": f"{row['company']} – сайт, {FORM_NAME[row['form']].lower()}",
             "pipeline_id": PIPELINE,
             "custom_fields_values": cf or None,
-            "_embedded": {"tags": [{"name": TAG[row["form"]]}], "contacts": [{"id": cid, "is_main": True}]}}])
+            "_embedded": {"tags": [{"id": TAG[row["form"]]}], "contacts": [{"id": cid, "is_main": True}]}}])
         lead_id = r["_embedded"]["leads"][0]["id"]
     await sc._req("POST", f"/leads/{lead_id}/notes",
                   json=[{"note_type": "common", "params": {"text": _note(row)}}])
@@ -215,7 +215,8 @@ def add_routes(web_app, db):
         return resp
 
     def _json(request, data, status=200):
-        return _cors(request, web.json_response(data, status=status))
+        return _cors(request, web.json_response(
+            data, status=status, dumps=lambda o: json.dumps(o, ensure_ascii=False)))
 
     async def options(request):
         return _cors(request, web.Response(status=204))
