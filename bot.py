@@ -7356,6 +7356,11 @@ def main():
         site_consent.register(app, db)
     except Exception as e:
         logger.exception(f"site_consent.register упал: {e}")
+    try:
+        import site_lead
+        site_lead.register(app, db)
+    except Exception as e:
+        logger.exception(f"site_lead.register упал: {e}")
     # Посредник для ИИ-агента Руслана: реклама и обезличенные лиды (доработка №55).
     try:
         import ads_gate
@@ -8566,6 +8571,12 @@ def main():
             await handle_amo_webhook(request, app, db)
             return web.Response(text="ok")
         web_app.router.add_post("/webhook/amocrm", handle_amo_webhook_route)
+        # Приём заявок с собственной формы сайта (23.12.2026).
+        try:
+            import site_lead
+            site_lead.add_routes(web_app, db)
+        except Exception as e:
+            logger.exception(f"site_lead.add_routes упал: {e}")
 
         # ─── Market Intel: эндпоинты для скилла update-market-intel ──────────
         market_intel_token = os.getenv("MARKET_INTEL_TOKEN", "")

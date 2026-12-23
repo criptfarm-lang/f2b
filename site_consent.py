@@ -188,6 +188,8 @@ async def tick(db) -> int:
     for l in leads:
         if l["id"] in seen or _form(l) == "форма сайта":
             continue
+        if l["created_at"] > time.time() - 180:   # свою заявку пишет site_lead.push – не опережаем
+            continue
         cs = (l.get("_embedded") or {}).get("contacts") or []
         main = next((c for c in cs if c.get("is_main")), cs[0] if cs else None)
         if not main:
