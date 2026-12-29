@@ -5,8 +5,10 @@
 В каждой приёмке МС есть флажок «Одобрено технологом». Технолог осматривает
 приход и ставит галочку. Если галочки нет дольше порога (охлаждённое – 1 день,
 замороженное – 3 дня, календарные дни от даты приёмки), раз в день в 10:00 МСК
-бот шлёт список в личку закупщикам: Беляковой – сырьё, Павленко –
-привлечённые; каждый день в списке – штраф 5 000 ₽ за приёмку.
+бот шлёт список в личку закупщику; каждый день в списке – штраф 5 000 ₽ за приёмку.
+Ответственный (решение руководителя 29.12.2026) – автор заказа поставщику, к
+которому привязана приёмка. Нет заказа или автор не закупщик – по группе товара:
+сырьё – Белякова, привлечённые – Павленко.
 
 Правило собственника 16.11.2026: одобрено, только если флажок включил технолог
 (сейчас Маланчук, uid `alexandr@vicpure`). Проверяем по аудиту приёмки: последняя
@@ -66,8 +68,10 @@ def technologist_uids() -> set[str]:
 # когда приёмка попала в список, – запись в public.tech_approval_penalty,
 # её читает мотивация закупщиков (f2b-publisher buyer_kpi / buyer_kpi_moz).
 BUYERS = {
-    "belyakova": {"chat": BELYAKOVA_ID, "group": GROUP_RAW},
-    "kristina": {"chat": PAVLENKO_ID, "group": GROUP_ATTR},
+    "belyakova": {"chat": BELYAKOVA_ID, "group": GROUP_RAW,
+                  "uid": "alexandra@vicpure", "fio": "Белякова"},
+    "kristina": {"chat": PAVLENKO_ID, "group": GROUP_ATTR,
+                 "uid": "snab2@vicpure", "fio": "Павленко"},
 }
 
 
@@ -186,6 +190,25 @@ async def approval_by_audit(session, supply_id: str) -> tuple[bool, str | None]:
     return False, None
 
 
+async def order_author(session, order_href: str) -> str | None:
+    """uid создавшего заказ поставщику (по аудиту – владельца могут сменить)."""
+    data = await _get(session, f"{order_href.split('?')[0]}/audit", {"limit": 100})
+    for row in data.get("rows", []):
+        if row.get("eventType") == "create":
+            return row.get("uid")
+    return None
+
+
+async def responsible(session, card: dict) -> list[str]:
+    """Ключи BUYERS: автор заказа поставщику, иначе – по группе товара."""
+    if card["order_href"]:
+        uid = await order_author(session, card["order_href"])
+        who = [k for k, cfg in BUYERS.items() if cfg["uid"] == uid]
+        if who:
+            return who
+    return [k for k, cfg in BUYERS.items() if cfg["group"] in card["groups"]]
+
+
 # ── разбор ───────────────────────────────────────────────────────────────────
 def _flag(supply: dict):
     for a in supply.get("attributes") or []:
@@ -228,17 +251,13 @@ def analyze(supply: dict) -> dict | None:
         "items": items,
         "qty": qty,
         "flag": _flag(supply),
+        "order_href": ((supply.get("purchaseOrder") or {}).get("meta") or {}).get("href") or "",
         "url": (supply.get("meta") or {}).get("uuidHref") or "",
     }
 
 
 def buyers(card: dict) -> str:
-    who = []
-    if GROUP_RAW in card["groups"]:
-        who.append("Белякова")
-    if GROUP_ATTR in card["groups"]:
-        who.append("Павленко")
-    return ", ".join(who)
+    return ", ".join(BUYERS[k]["fio"] for k in card["buyers"])
 
 
 async def _employee_names(session) -> dict[str, str]:
@@ -266,6 +285,7 @@ async def collect(today: date | None = None) -> list[dict]:
             # стоит галочка, значит одобрено; кто ставил, больше не проверяем.
             if card["flag"] is True:
                 continue
+            card["buyers"] = await responsible(session, card)
             out.append(card)
     out.sort(key=lambda c: c["age"], reverse=True)
     return out
@@ -344,7 +364,7 @@ async def run(app, dry_run: bool = False) -> dict:
     cards = await collect(today)
     stats = {"supplies": len(cards)}
     for buyer, cfg in BUYERS.items():
-        mine = [c for c in cards if cfg["group"] in c["groups"]]
+        mine = [c for c in cards if buyer in c["buyers"]]
         stats[buyer] = len(mine)
         if not mine:
             continue
